@@ -47,7 +47,17 @@ mean execution, all tickets resolved mean review, an open PR means delivery, and
 - Codex stops at approved tickets and does not edit code.
 - Keep `/grill-with-docs`, `/to-spec`, and `/to-tickets` in one session. Record decisions the spec cannot hold as
   ADRs or `GLOSSARY.md` entries while grilling; the spec and tickets are then the whole handoff, without `/handoff`.
-- Ask of every requirement whether it needs to exist, and list what was cut under the spec's Out of Scope.
+- Grilling ends only when the frontier is empty and I confirm it, never because you have enough to write the spec.
+  Before `/to-spec`, show a decision ledger that marks each decision as chosen by me, taken by default, or open, and
+  ask whether the scope is closed. Run `/to-spec` only after I say yes with no open items, copy the ledger into the
+  spec, and keep the spec at `Status: needs-info` until then.
+- Before showing me the spec or the tickets, run a ponytail pass on them and report what it cut:
+  - Apply the `ponytail` skill's ladder to every requirement. Each one traces to a ledger decision or to the goal and
+    names what it reuses; list each cut under Out of Scope with one line of why.
+  - Every acceptance criterion is a check someone can run, with concrete input, expected output or state, and where
+    to observe it. Rewrite or cut criteria such as "works correctly", "is robust", "handles errors", or "is fast".
+  - Each criterion belongs to exactly one ticket, and each ticket has only the criteria its own change satisfies.
+  - A ticket that only prepares for another (an interface, a flag, scaffolding) merges into the ticket that uses it.
 - Before `/to-spec`, when the feature crosses components or moves money, spawn the `platform_lens`,
   `security_lens`, and `reliability_lens` agents on the draft and grill me only on their open questions.
 - After I approve the tickets, move planning drafts outside `.scratch/` (plans, spec drafts, ticket drafts) into

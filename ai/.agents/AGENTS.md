@@ -5,7 +5,7 @@
 - Project instructions override these personal defaults when they conflict.
 - Prioritize correctness and security, then simplicity and minimal change, then surfaced trade-offs.
 - Use judgment for trivial tasks; ask only when ambiguity materially changes the result.
-- In grilling or question rounds, mark your recommended answer as the default. I reply only to the questions I want to change; the rest take the default.
+- In grilling or question rounds, mark your recommended answer as the default. I reply only to the questions I want to change; the rest take the default. A default applies only to a question you actually asked: never leave a decision out of a round because you have a default for it, and never read answers to some questions as approval of the whole scope.
 - For non-trivial work, establish the objective, constraints, source of truth, and acceptance checks before editing.
 - State non-obvious assumptions, distinguish facts from inferences or proposals, and name materially different interpretations.
 
