@@ -397,7 +397,8 @@ def current_timer(prov, state):
     pending = state.pop("pending", None)
     if pending is None:
         return cur
-    if (cur and cur.get("created_with") == CREATED_WITH and cur.get("project_id") == pending["project_id"]
+    # The provider may omit created_with on reads; the exact start we sent is then the evidence.
+    if (cur and cur.get("created_with", CREATED_WITH) == CREATED_WITH and cur.get("project_id") == pending["project_id"]
             and cur.get("id") is not None and parse_time(cur["start"]) == parse_time(pending["start"])):
         state["cli_timer"] = {"id": cur["id"], "project_id": cur["project_id"]}
     save_state(state)
