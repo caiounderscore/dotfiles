@@ -1,0 +1,510 @@
+#!/usr/bin/env python3
+"""track: query and control the Toggl Track timer from the current workspace.
+
+Standard library only. The private per-machine map lives in
+~/.config/track/config.json (see docs/track.config.example.json); state in
+~/.agents/state/track/state.json. Observation is the default: unless the map
+sets "writing": true, mutating commands print what they would send and do
+nothing. The API token is read from the macOS Keychain inside this process
+only and is never printed, exported, logged or stored.
+"""
+import argparse
+import base64
+import json
+import os
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timedelta, timezone
+
+DEFAULT_BASE = "https://api.track.toggl.com/api/v9"
+LOOPBACK = {"127.0.0.1", "localhost", "::1"}
+CREATED_WITH = "dotfiles-track"
+MANIFEST = ".task-workspace.json"
+
+
+class Fail(Exception):
+    pass
+
+
+def home():
+    return os.environ.get("HOME") or os.path.expanduser("~")
+
+
+def config_path():
+    return os.path.join(home(), ".config", "track", "config.json")
+
+
+def state_path():
+    return os.path.join(home(), ".agents", "state", "track", "state.json")
+
+
+def load_config():
+    try:
+        with open(config_path()) as fh:
+            cfg = json.load(fh)
+    except FileNotFoundError:
+        raise Fail("no map found; copy docs/track.config.example.json to ~/.config/track/config.json")
+    except (OSError, ValueError):
+        raise Fail("the map in ~/.config/track/config.json is unreadable or not valid JSON")
+    if not isinstance(cfg.get("projects"), list):
+        raise Fail("the map needs a 'projects' list")
+    return cfg
+
+
+def load_state():
+    try:
+        with open(state_path()) as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(state):
+    path = state_path()
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as fh:
+        json.dump(state, fh, sort_keys=True)
+    os.replace(tmp, path)
+
+
+# ---------------------------------------------------------------- mapping
+
+def real(path):
+    return os.path.realpath(os.path.expanduser(path))
+
+
+def parts(path):
+    return [p for p in path.split(os.sep) if p]
+
+
+def under(path, root):
+    """Component-wise prefix test: 'opsteam/superlogica-old' is not under 'opsteam/superlogica'."""
+    a, b = parts(path), parts(root)
+    return a[:len(b)] == b
+
+
+def match_root(cfg, path):
+    """Most specific root wins. Returns (entry, kind) with kind 'mapped', 'explicit' or None."""
+    best = None
+    for entry in cfg["projects"]:
+        root = real(entry["root"])
+        if under(path, root) and (best is None or len(parts(root)) > best[0]):
+            best = (len(parts(root)), entry)
+    if best is None:
+        return None, None
+    entry = best[1]
+    return (entry, "mapped") if entry.get("project_id") else (entry, "explicit")
+
+
+def git_source(path):
+    """Source checkout of a worktree, through the Git common dir."""
+    try:
+        out = subprocess.run(
+            ["git", "-C", path, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    common = out.stdout.strip()
+    if out.returncode != 0 or not common or os.path.basename(common) != ".git":
+        return None
+    return os.path.dirname(real(common))
+
+
+def resolve_repo(cfg, path):
+    entry, kind = match_root(cfg, path)
+    if kind == "mapped":
+        return entry, "path"
+    source = git_source(path)
+    if source:
+        entry2, kind2 = match_root(cfg, source)
+        if kind2 == "mapped":
+            return entry2, "git worktree"
+    return (entry, "explicit") if kind == "explicit" else (None, None)
+
+
+def find_manifest(path):
+    cur = path
+    while True:
+        candidate = os.path.join(cur, MANIFEST)
+        if os.path.isfile(candidate) and not os.path.islink(candidate):
+            return cur, candidate
+        if cur == os.sep:
+            return None, None
+        cur = os.path.dirname(cur)
+
+
+def resolve(cfg, path):
+    """Returns (entry or None, how, reason)."""
+    path = real(path)
+    entry, how = resolve_repo(cfg, path)
+    if how in ("path", "git worktree"):
+        return entry, how, ""
+    root, manifest = find_manifest(path)
+    if manifest:
+        try:
+            with open(manifest) as fh:
+                data = json.load(fh)
+            if real(data["root"]) != root:
+                raise ValueError
+            repos = [real(r["path"]) for r in data["repositories"]]
+        except (OSError, ValueError, KeyError, TypeError):
+            return None, None, "task manifest is inconsistent"
+        found = {}
+        for repo in repos:
+            e, h = resolve_repo(cfg, repo)
+            if h not in ("path", "git worktree"):
+                return None, None, "a task repository has no mapped project"
+            found[e["project_id"]] = e
+        if len(found) == 1:
+            return next(iter(found.values())), "task manifest", ""
+        return None, None, "task root mixes projects or clients" if found else "task manifest lists no repositories"
+    if how == "explicit":
+        return None, None, "this root needs an explicit project (--project)"
+    return None, None, "path is not under a mapped root"
+
+
+def project_by_name(cfg, name):
+    hits = [e for e in cfg["projects"] if e.get("project_id")
+            and (e.get("project", "").lower() == name.lower() or str(e["project_id"]) == name)]
+    if len(hits) != 1:
+        raise Fail("project %r is %s in the map" % (name, "ambiguous" if hits else "not found"))
+    return hits[0]
+
+
+def target_entry(cfg, args):
+    if getattr(args, "project", None):
+        return project_by_name(cfg, args.project)
+    entry, _, reason = resolve(cfg, os.getcwd())
+    if entry is None:
+        raise Fail("no attribution: %s" % reason)
+    return entry
+
+
+# --------------------------------------------------------------- provider
+
+def base_url():
+    base = os.environ.get("TRACK_API_BASE")
+    if not base:
+        return DEFAULT_BASE
+    u = urllib.parse.urlparse(base)
+    if u.scheme not in ("http", "https") or u.hostname not in LOOPBACK or u.username or u.password:
+        raise Fail("TRACK_API_BASE is refused: only a loopback host is allowed")
+    return base.rstrip("/")
+
+
+def read_token(cfg):
+    kc = cfg.get("keychain") or {}
+    try:
+        out = subprocess.run(
+            ["security", "find-generic-password", "-s", kc.get("service", ""), "-a", kc.get("account", ""), "-w"],
+            capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        raise Fail("credential unavailable")
+    token = out.stdout.strip()
+    if out.returncode != 0 or not token:
+        raise Fail("credential unavailable")
+    return token
+
+
+class Provider:
+    def __init__(self, cfg):
+        self.base = base_url()
+        self.cfg = cfg
+        self._auth = None
+
+    def call(self, method, path, body=None):
+        if self._auth is None:
+            raw = (read_token(self.cfg) + ":api_token").encode()
+            self._auth = "Basic " + base64.b64encode(raw).decode()
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(self.base + path, data=data, method=method)
+        req.add_header("Authorization", self._auth)
+        req.add_header("Content-Type", "application/json")
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                text = resp.read().decode()
+        except urllib.error.HTTPError as err:
+            if err.code in (401, 403):
+                raise Fail("credential rejected by the provider")
+            if err.code in (402, 429):
+                raise Fail("provider quota or rate limit reached; retry later")
+            raise Fail("provider error (HTTP %d)" % err.code)
+        except (urllib.error.URLError, OSError, TimeoutError):
+            raise Fail("provider unreachable")
+        return json.loads(text) if text.strip() else None
+
+    def current(self):
+        return self.call("GET", "/me/time_entries/current")
+
+    def projects(self, wid):
+        out, page = [], 1
+        while True:
+            batch = self.call("GET", "/workspaces/%s/projects?active=both&per_page=200&page=%d" % (wid, page)) or []
+            out += batch
+            if len(batch) < 200:
+                return out
+            page += 1
+
+
+# ---------------------------------------------------------------- helpers
+
+def utc(dt):
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def now():
+    return datetime.now(timezone.utc).replace(microsecond=0)
+
+
+def parse_time(text):
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        raise Fail("time %r is not ISO 8601" % text)
+    if dt.tzinfo is None:
+        raise Fail("time %r needs a UTC offset (for example 2026-12-03T14:00:00-03:00)" % text)
+    return dt
+
+
+def elapsed(start):
+    secs = int((now() - parse_time(start)).total_seconds())
+    return "%02d:%02d:%02d" % (secs // 3600, secs % 3600 // 60, secs % 60)
+
+
+def writing(cfg):
+    return cfg.get("writing") is True
+
+
+def new_entry(cfg, entry, **extra):
+    body = {"created_with": CREATED_WITH, "workspace_id": cfg["workspace_id"],
+            "project_id": entry["project_id"],
+            "description": cfg.get("description", "Consultoria de infraestrutura"),
+            "tags": entry.get("tags", [])}
+    body.update(extra)
+    return body
+
+
+def send(cfg, prov, method, path, body=None):
+    """The single mutation point: observation prints, writing sends."""
+    if not writing(cfg):
+        print("observation: would send %s %s %s" % (method, path, json.dumps(body, sort_keys=True) if body else ""))
+        return None
+    return prov.call(method, path, body) or {}
+
+
+def owned(state, cur):
+    return bool(cur) and (state.get("cli_timer") or {}).get("id") == cur.get("id")
+
+
+def stop_owned(cfg, prov, cur):
+    send(cfg, prov, "PATCH", "/workspaces/%s/time_entries/%s/stop" % (cur["workspace_id"], cur["id"]))
+
+
+def begin(cfg, prov, state, entry):
+    body = new_entry(cfg, entry, start=utc(now()), duration=-1)
+    made = send(cfg, prov, "POST", "/workspaces/%s/time_entries" % cfg["workspace_id"], body)
+    if made:
+        state["cli_timer"] = {"id": made["id"], "project_id": entry["project_id"]}
+        state.pop("manual_pause", None)
+        save_state(state)
+        print("started %s / %s" % (entry["client"], entry["project"]))
+
+
+# --------------------------------------------------------------- commands
+
+def cmd_status(cfg, args):
+    entry, how, reason = resolve(cfg, os.getcwd())
+    if entry:
+        print("client: %s\nproject: %s\nresolved: %s" % (entry["client"], entry["project"], how))
+    else:
+        print("path: unmapped (%s)" % reason)
+    print("mode: %s" % ("writing" if writing(cfg) else "observation"))
+    state = load_state()
+    if state.get("manual_pause"):
+        print("manual pause: recorded (track resume)")
+    try:
+        cur = Provider(cfg).current()
+    except Fail as err:
+        print("timer: unavailable (%s)" % err)
+        return 0
+    if not cur or cur.get("duration", -1) >= 0:
+        print("timer: none running")
+        return 0
+    known = next((e for e in cfg["projects"] if e.get("project_id") == cur.get("project_id")), None)
+    label = "%s / %s" % (known["client"], known["project"]) if known else "project id %s" % cur.get("project_id")
+    print("timer: running %s (%s, %s)" % (elapsed(cur["start"]), label,
+                                           "started by track" if owned(state, cur) else "not started by track"))
+    return 0
+
+
+def cmd_start(cfg, args):
+    entry, prov, state = target_entry(cfg, args), Provider(cfg), load_state()
+    cur = prov.current()
+    if cur:
+        if owned(state, cur) and cur.get("project_id") == entry["project_id"]:
+            print("already running; nothing to do")
+            return 0
+        raise Fail("a timer is already running (use 'track switch' for one started by track; others are never touched)")
+    begin(cfg, prov, state, entry)
+    return 0
+
+
+def cmd_stop(cfg, args):
+    prov, state = Provider(cfg), load_state()
+    cur = prov.current()
+    if not cur:
+        if state.pop("manual_pause", None) is not None:
+            if writing(cfg):
+                save_state(state)
+            print("cleared the recorded pause")
+        else:
+            print("no timer running")
+        return 0
+    if not owned(state, cur):
+        raise Fail("the running timer was not started by track; it is left alone")
+    stop_owned(cfg, prov, cur)
+    if writing(cfg):
+        state.pop("cli_timer", None)
+        state.pop("manual_pause", None)
+        save_state(state)
+        print("stopped")
+    return 0
+
+
+def cmd_pause(cfg, args):
+    prov, state = Provider(cfg), load_state()
+    cur = prov.current()
+    if not cur:
+        print("already paused" if state.get("manual_pause") else "no timer running")
+        return 0
+    if not owned(state, cur):
+        raise Fail("the running timer was not started by track; it is left alone")
+    stop_owned(cfg, prov, cur)
+    if writing(cfg):
+        state.pop("cli_timer", None)
+        state["manual_pause"] = {"project_id": cur.get("project_id"), "paused_at": utc(now())}
+        save_state(state)
+        print("paused; the elapsed period is kept in the stopped entry")
+    return 0
+
+
+def cmd_resume(cfg, args):
+    prov, state = Provider(cfg), load_state()
+    pause = state.get("manual_pause")
+    cur = prov.current()
+    if cur:
+        if owned(state, cur):
+            print("already running; nothing to do")
+            return 0
+        raise Fail("a timer is running; resume leaves it alone and keeps the pause")
+    if not pause:
+        raise Fail("nothing is paused")
+    entry = next((e for e in cfg["projects"] if e.get("project_id") == pause["project_id"]), None)
+    if not entry:
+        raise Fail("the paused project is no longer in the map")
+    begin(cfg, prov, state, entry)
+    return 0
+
+
+def cmd_switch(cfg, args):
+    entry, prov, state = target_entry(cfg, args), Provider(cfg), load_state()
+    cur = prov.current()
+    if cur:
+        if not owned(state, cur):
+            raise Fail("the running timer was not started by track; it is left alone")
+        if cur.get("project_id") == entry["project_id"]:
+            print("already running; nothing to do")
+            return 0
+        stop_owned(cfg, prov, cur)
+        state.pop("cli_timer", None)
+    begin(cfg, prov, state, entry)
+    return 0
+
+
+def cmd_add(cfg, args):
+    entry, prov = target_entry(cfg, args), Provider(cfg)
+    start, stop = parse_time(args.start), parse_time(args.stop)
+    seconds = int((stop - start).total_seconds())
+    if seconds <= 0 or start.microsecond or stop.microsecond:
+        raise Fail("stop must be after start, in whole seconds")
+    day = timedelta(days=1)
+    window = "?start_date=%s&end_date=%s" % (
+        urllib.parse.quote(utc(start - day)), urllib.parse.quote(utc(stop + day)))
+    for e in prov.call("GET", "/me/time_entries" + window) or []:
+        if (e.get("project_id") == entry["project_id"] and e.get("stop")
+                and parse_time(e["start"]) == start and parse_time(e["stop"]) == stop):
+            print("entry already exists; nothing to do")
+            return 0
+    body = new_entry(cfg, entry, start=utc(start), stop=utc(stop), duration=seconds)
+    if send(cfg, prov, "POST", "/workspaces/%s/time_entries" % cfg["workspace_id"], body):
+        print("added %ds" % seconds)
+    return 0
+
+
+def cmd_setup(cfg, args):
+    """Read-only: validates IDs and project-to-client links; edits nothing."""
+    prov = Provider(cfg)
+    wid = cfg["workspace_id"]
+    workspaces = prov.call("GET", "/me/workspaces") or []
+    print("workspace %s: %s" % (wid, "found" if any(w["id"] == wid for w in workspaces) else "INACTIVE (missing)"))
+    clients = {c["id"]: c for c in prov.call("GET", "/workspaces/%s/clients?status=both" % wid) or []}
+    projects = prov.projects(wid)
+    for e in cfg["projects"]:
+        cid, pid = e.get("client_id"), e.get("project_id")
+        label = "%s / %s" % (e.get("client", "?"), e.get("project", "(root)"))
+        if not pid and e.get("explicit_project"):
+            status = "inactive (generic root, explicit project required)"
+        elif not pid:
+            twins = [p for p in projects if p["name"] == e.get("project") and p.get("client_id") == cid]
+            status = ("inactive (ambiguous, %d same-name projects under this client)" % len(twins) if len(twins) > 1
+                      else "inactive (id not pinned, candidate project_id=%s)" % twins[0]["id"] if twins
+                      else "inactive (project missing)")
+        else:
+            proj = next((p for p in projects if p["id"] == pid), None)
+            client = clients.get(cid)
+            if not client:
+                status = "inactive (client missing)"
+            elif client.get("archived"):
+                status = "inactive (client archived)"
+            elif not proj:
+                twins = [p for p in projects if p["name"] == e.get("project") and p.get("client_id") == cid]
+                status = ("inactive (ambiguous, %d same-name projects under this client)" % len(twins)
+                          if len(twins) > 1 else "inactive (project missing)")
+            elif proj.get("client_id") != cid:
+                status = "inactive (project linked to another client)"
+            elif not proj.get("active", True):
+                status = "inactive (project archived)"
+            else:
+                status = "active"
+        print("%s: client_id=%s project_id=%s -> %s" % (label, cid, pid, status))
+    print("hooks and settings files: not modified (preview only)")
+    return 0
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(prog="track")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    for name, fn in (("status", cmd_status), ("setup", cmd_setup), ("stop", cmd_stop),
+                     ("pause", cmd_pause), ("resume", cmd_resume)):
+        sub.add_parser(name).set_defaults(fn=fn)
+    for name, fn in (("start", cmd_start), ("switch", cmd_switch), ("add", cmd_add)):
+        p = sub.add_parser(name)
+        p.add_argument("--project")
+        if name == "add":
+            p.add_argument("--start", required=True)
+            p.add_argument("--stop", required=True)
+        p.set_defaults(fn=fn)
+    args = ap.parse_args(argv)
+    try:
+        return args.fn(load_config(), args)
+    except Fail as err:
+        print("track: %s" % err, file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

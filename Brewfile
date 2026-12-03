@@ -22,6 +22,9 @@ brew "hwatch"
 # Used by the Claude Code statusLine command
 brew "jq"
 
+# Runs the standard-library `track` CLI (track/.local/bin/track)
+brew "python"
+
 # Go toolchain used by the enabled Claude Code gopls plugin
 brew "go"
 brew "gopls"

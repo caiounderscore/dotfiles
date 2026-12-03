@@ -39,6 +39,13 @@ stow --simulate --verbose=2 \
 stow --verbose=1 \
   --dir="$REPO_DIR" --target="$HOME" "${BASE_PACKAGES[@]}"
 
+# 4b. The track CLI lands in ~/.local/bin. --no-folding keeps ~/.local a real
+#     directory so nothing else written there ends up inside the repository.
+stow --simulate --verbose=2 --no-folding \
+  --dir="$REPO_DIR" --target="$HOME" track
+stow --verbose=1 --no-folding \
+  --dir="$REPO_DIR" --target="$HOME" track
+
 # 5. Inventory/migrate the legacy skill root and language state, then preview
 #    and stow the neutral ai package plus the Claude, Codex, OpenClaude, and opencode adapters.
 bash "$REPO_DIR/scripts/setup-ai.sh" --apply

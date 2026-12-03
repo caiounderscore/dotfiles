@@ -1,0 +1,472 @@
+#!/usr/bin/env bash
+# Integration tests for the `track` CLI. A stdlib HTTP server on loopback plays
+# Toggl and records every request; a fake `security` plays the Keychain. Git and
+# the filesystem are real, under one disposable root. Nothing here touches the
+# real Keychain, the real ~/.config, or api.track.toggl.com.
+set -Eeuo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+readonly SCRIPT_DIR
+SOURCE_REPO="$(cd -- "$SCRIPT_DIR/.." && pwd -P)"
+readonly SOURCE_REPO
+readonly TRACK_SOURCE="$SOURCE_REPO/track/.local/bin/track"
+readonly SKILL_SOURCE="$SOURCE_REPO/ai/.agents/skills/track/SKILL.md"
+readonly EXAMPLE_CONFIG="$SOURCE_REPO/docs/track.config.example.json"
+
+for command_name in curl git jq python3; do
+  command -v "$command_name" >/dev/null 2>&1 || {
+    printf 'test-track: required command not found: %s\n' "$command_name" >&2
+    exit 1
+  }
+done
+
+TEST_ROOT=$(mktemp -d /tmp/dotfiles-track.XXXXXX)
+readonly TEST_ROOT
+TEST_ROOT_REAL=$(cd -- "$TEST_ROOT" && pwd -P)
+readonly TEST_ROOT_REAL
+readonly TEST_HOME="$TEST_ROOT_REAL/home"
+readonly STUBS="$TEST_ROOT_REAL/bin"
+readonly REQUEST_LOG="$TEST_ROOT_REAL/requests.jsonl"
+readonly SECURITY_LOG="$TEST_ROOT_REAL/security.log"
+readonly TOKEN_FILE="$TEST_ROOT_REAL/token"
+readonly TOKEN='tok_SECRET_9f3a7c21'
+readonly CONFIG_FILE="$TEST_HOME/.config/track/config.json"
+readonly STATE_FILE="$TEST_HOME/.agents/state/track/state.json"
+SERVER_PID=""
+
+mkdir -p -- "$TEST_HOME/.config/track" "$STUBS" "$TEST_HOME/projects"
+printf '%s\n' "$TOKEN" >"$TOKEN_FILE"
+: >"$SECURITY_LOG"
+
+cleanup() {
+  if [[ -n "$SERVER_PID" ]]; then
+    kill "$SERVER_PID" 2>/dev/null || true
+    wait "$SERVER_PID" 2>/dev/null || true
+  fi
+  if [[ "$TEST_ROOT" != /tmp/dotfiles-track.* ]]; then
+    printf 'test-track: refusing unsafe cleanup path: %s\n' "$TEST_ROOT" >&2
+    return
+  fi
+  rm -r -- "$TEST_ROOT"
+}
+trap cleanup EXIT
+
+TEST_NUMBER=0
+CURRENT_TEST=""
+
+fail() {
+  printf 'not ok %s - %s: %s\n' "$TEST_NUMBER" "$CURRENT_TEST" "$*" >&2
+  [[ -z "${OUT:-}" ]] || { printf '  | stdout: %s\n  | stderr: %s\n' "$(<"$OUT")" "$(<"$ERR")" >&2; }
+  exit 1
+}
+
+assert_eq() {
+  [[ "$2" == "$1" ]] || fail "$3 (expected '$1', got '$2')"
+}
+
+assert_in() {
+  local file="$1" needle="$2" description="$3"
+  grep -qF -- "$needle" "$file" || fail "$description (missing '$needle')"
+}
+
+assert_not_in() {
+  local file="$1" needle="$2" description="$3"
+  if grep -qF -- "$needle" "$file"; then fail "$description (found '$needle')"; fi
+}
+
+# ---------------------------------------------------------------- stubs
+
+# Fake Keychain: records its arguments, answers only the token lookup.
+cat >"$STUBS/security" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$FAKE_SECURITY_LOG"
+[[ "$1" == find-generic-password && -f "$FAKE_TOKEN_FILE" ]] || exit 44
+cat "$FAKE_TOKEN_FILE"
+EOF
+chmod +x "$STUBS/security"
+ln -s "$TRACK_SOURCE" "$STUBS/track"
+
+# Simulated Toggl v9: records every request, never logs the control endpoints.
+cat >"$TEST_ROOT_REAL/server.py" <<'EOF'
+import base64, json, os, sys, time
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from urllib.parse import urlparse, parse_qs
+
+TOKEN, LOG, PORTFILE, WID = os.environ["SIM_TOKEN"], os.environ["SIM_LOG"], os.environ["SIM_PORT"], 1000
+CLIENTS = [dict(id=11, name="Opsteam", archived=False), dict(id=12, name="Padoque", archived=False),
+           dict(id=13, name="BladeCP", archived=False), dict(id=14, name="OtherCo", archived=False),
+           dict(id=15, name="OldCo", archived=True)]
+PROJECTS = [dict(id=21, name="Superlógica", client_id=11, active=True),
+            dict(id=22, name="Data Consulting", client_id=12, active=True),
+            dict(id=23, name="Platform Engineering", client_id=13, active=True),
+            dict(id=24, name="Superlógica", client_id=14, active=True),
+            dict(id=25, name="Fourth", client_id=12, active=True),
+            dict(id=26, name="Archived", client_id=11, active=False),
+            dict(id=27, name="Twin", client_id=12, active=True),
+            dict(id=28, name="Twin", client_id=12, active=True),
+            dict(id=29, name="Old", client_id=15, active=True)]
+entries, delay, nxt = [], [0.0], [1]
+
+def now():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def reply(self, code, body):
+        data = json.dumps(body).encode()
+        self.send_response(code); self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
+    def body(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        return json.loads(self.rfile.read(n)) if n else None
+    def handle_any(self, method):
+        u = urlparse(self.path); q = parse_qs(u.query); body = self.body()
+        if u.path.startswith("/__"):
+            if u.path == "/__delay": delay[0] = float(q["s"][0])
+            if u.path == "/__reset": entries.clear()
+            if u.path == "/__manual":
+                entries.append(dict(id=nxt[0], workspace_id=WID, project_id=body["project_id"], start=now(),
+                                    stop=None, duration=-1, created_with="mobile", tags=[]))
+                nxt[0] += 1
+            return self.reply(200, {})
+        with open(LOG, "a") as fh:
+            fh.write(json.dumps(dict(method=method, path=self.path, body=body)) + "\n")
+        want = "Basic " + base64.b64encode((TOKEN + ":api_token").encode()).decode()
+        if self.headers.get("Authorization") != want: return self.reply(403, "bad credential")
+        p = u.path.removeprefix("/api/v9")
+        if p == "/me/workspaces": return self.reply(200, [dict(id=WID, name="W")])
+        if p == f"/workspaces/{WID}/clients": return self.reply(200, CLIENTS)
+        if p == f"/workspaces/{WID}/projects": return self.reply(200, PROJECTS)
+        if p == "/me/time_entries/current":
+            time.sleep(delay[0])
+            return self.reply(200, next((e for e in entries if e["stop"] is None), None))
+        if p == "/me/time_entries" and method == "GET": return self.reply(200, entries)
+        if p == f"/workspaces/{WID}/time_entries" and method == "POST":
+            e = dict(body, id=nxt[0]); nxt[0] += 1
+            e["stop"] = body.get("stop"); entries.append(e); return self.reply(200, e)
+        if p.endswith("/stop") and method == "PATCH":
+            eid = int(p.split("/")[-2])
+            for e in entries:
+                if e["id"] == eid: e["stop"] = now(); e["duration"] = 1; return self.reply(200, e)
+        self.reply(404, "no")
+    def do_GET(self): self.handle_any("GET")
+    def do_POST(self): self.handle_any("POST")
+    def do_PATCH(self): self.handle_any("PATCH")
+
+srv = HTTPServer(("127.0.0.1", 0), H)
+open(PORTFILE, "w").write(str(srv.server_port))
+srv.serve_forever()
+EOF
+
+SIM_TOKEN="$TOKEN" SIM_LOG="$REQUEST_LOG" SIM_PORT="$TEST_ROOT_REAL/port" \
+  python3 "$TEST_ROOT_REAL/server.py" &
+SERVER_PID=$!
+for _ in $(seq 100); do [[ -s "$TEST_ROOT_REAL/port" ]] && break; sleep 0.1; done
+[[ -s "$TEST_ROOT_REAL/port" ]] || { printf 'test-track: simulator did not start\n' >&2; exit 1; }
+SIM_URL="http://127.0.0.1:$(<"$TEST_ROOT_REAL/port")"
+readonly SIM_URL
+sim() { curl -fsS -X POST "$SIM_URL/$1" ${2:+-d "$2"} >/dev/null; }
+
+# ---------------------------------------------------------------- helpers
+
+OUT="$TEST_ROOT_REAL/out"
+ERR="$TEST_ROOT_REAL/err"
+RC=0
+
+# run_in DIR args...: runs `track` in DIR with the sandboxed HOME and PATH.
+run_in() {
+  local dir="$1"
+  shift
+  RC=0
+  (cd -- "$dir" && HOME="$TEST_HOME" PATH="$STUBS:$PATH" TRACK_API_BASE="${TRACK_API_BASE_OVERRIDE:-$SIM_URL/api/v9}" \
+    FAKE_SECURITY_LOG="$SECURITY_LOG" FAKE_TOKEN_FILE="$TOKEN_FILE" track "$@") >"$OUT" 2>"$ERR" || RC=$?
+}
+
+# write_config WRITING [EXTRA_PROJECT_JSON]
+write_config() {
+  local writing="$1" extra="${2:-}"
+  jq -n --argjson writing "$writing" --argjson extra "${extra:-null}" '
+    {writing: $writing, workspace_id: 1000, description: "Consultoria de infraestrutura",
+     keychain: {service: "svc-generic", account: "acct-generic"},
+     projects: ([
+      {root: "~/projects/padoque", client: "Padoque", project: "Data Consulting", client_id: 12, project_id: 22},
+      {root: "~/projects/bladecp", client: "BladeCP", project: "Platform Engineering", client_id: 13, project_id: 23},
+      {root: "~/projects/opsteam/superlogica", client: "Opsteam", project: "Superlógica", client_id: 11, project_id: 21, tags: ["remote"]},
+      {root: "~/projects/opsteam", client: "Opsteam", client_id: 11, explicit_project: true}
+     ] + (if $extra then [$extra] else [] end))}' >"$CONFIG_FILE"
+}
+
+create_repository() {
+  mkdir -p -- "$1"
+  git -C "$1" init -q -b main
+  git -C "$1" config user.name Test
+  git -C "$1" config user.email test@example.invalid
+  git -C "$1" commit -q --allow-empty -m initial
+}
+
+mutations() { jq -s '[.[] | select(.method != "GET")] | length' "$REQUEST_LOG"; }
+reset_sim() { sim __reset; : >"$REQUEST_LOG"; rm -f "$STATE_FILE"; }
+
+# write_manifest ROOT repo_path...
+write_manifest() {
+  local root="$1"
+  shift
+  mkdir -p -- "$root"
+  printf '%s\n' "$@" | jq -R '{path: .}' | jq -s --arg root "$root" \
+    '{workspace: "t", root: $root, repositories: .}' >"$root/.task-workspace.json"
+}
+
+# ---------------------------------------------------------------- fixtures
+
+readonly P="$TEST_HOME/projects"
+create_repository "$P/padoque"
+create_repository "$P/bladecp"
+create_repository "$P/opsteam/superlogica"
+create_repository "$P/opsteam/superlogica-old"
+create_repository "$P/opsteam/other"
+mkdir -p "$P/padoque/nested/deep" "$P/opsteam/superlogica/pkg"
+create_repository "$P/padoque/vendor/inner"
+ln -s "$P/bladecp" "$TEST_ROOT_REAL/link-to-bladecp"
+write_config false
+
+# ---------------------------------------------------------------- tests
+
+test_setup_validates_ids_and_preserves_hooks() {
+  mkdir -p "$TEST_HOME/.claude" "$TEST_HOME/.codex"
+  printf '{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"x"}]}]}}\n' >"$TEST_HOME/.claude/settings.json"
+  printf '{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"y"}]}]}}\n' >"$TEST_HOME/.codex/hooks.json"
+  local before
+  before=$(cat "$TEST_HOME/.claude/settings.json" "$TEST_HOME/.codex/hooks.json" | shasum)
+
+  run_in "$TEST_HOME" setup
+  assert_eq 0 "$RC" "first setup exit"
+  assert_in "$OUT" "Padoque / Data Consulting: client_id=12 project_id=22 -> active" "padoque link"
+  assert_in "$OUT" "BladeCP / Platform Engineering: client_id=13 project_id=23 -> active" "bladecp link"
+  assert_in "$OUT" "Opsteam / Superlógica: client_id=11 project_id=21 -> active" "homonym resolves to its own client by ID"
+  cp "$OUT" "$TEST_ROOT_REAL/setup1"
+  run_in "$TEST_HOME" setup
+  assert_eq 0 "$RC" "second setup exit"
+  cmp -s "$OUT" "$TEST_ROOT_REAL/setup1" || fail "second setup preview differs"
+  assert_eq "$before" "$(cat "$TEST_HOME/.claude/settings.json" "$TEST_HOME/.codex/hooks.json" | shasum)" "hooks files byte-identical"
+  assert_eq 1 "$(grep -c '"Stop"' "$TEST_HOME/.claude/settings.json")" "no duplicated hook"
+}
+
+test_setup_flags_ambiguous_missing_archived_inactive() {
+  local extra
+  for extra in \
+    '{"root":"~/projects/x1","client":"Padoque","project":"Twin","client_id":12}' \
+    '{"root":"~/projects/x2","client":"Opsteam","project":"Gone","client_id":11,"project_id":999}' \
+    '{"root":"~/projects/x3","client":"Opsteam","project":"Archived","client_id":11,"project_id":26}' \
+    '{"root":"~/projects/x4","client":"OldCo","project":"Old","client_id":15,"project_id":29}' \
+    '{"root":"~/projects/x5","client":"Padoque","project":"Wrong","client_id":12,"project_id":24}'; do
+    write_config false "$extra"
+    run_in "$TEST_HOME" setup
+    assert_eq 0 "$RC" "setup exit"
+    assert_in "$OUT" "inactive" "$extra"
+    case "$extra" in
+      *Twin*) assert_in "$OUT" "inactive (ambiguous" "ambiguous" ;;
+      *Gone*) assert_in "$OUT" "inactive (project missing)" "missing" ;;
+      *Archived*) assert_in "$OUT" "inactive (project archived)" "archived project" ;;
+      *OldCo*) assert_in "$OUT" "inactive (client archived)" "archived client" ;;
+      *Wrong*) assert_in "$OUT" "inactive (project linked to another client)" "diverging link" ;;
+    esac
+    assert_in "$OUT" "-> active" "valid links stay active"
+  done
+  write_config false
+}
+
+status_in() { run_in "$1" status; assert_eq 0 "$RC" "status exit"; }
+
+test_roots_nested_symlink() {
+  status_in "$P/padoque"; assert_in "$OUT" "client: Padoque" "padoque root"
+  status_in "$P/bladecp"; assert_in "$OUT" "client: BladeCP" "bladecp root"
+  status_in "$P/opsteam/superlogica/pkg"
+  assert_in "$OUT" "client: Opsteam" "superlogica client"
+  assert_in "$OUT" "project: Superlógica" "superlogica project"
+  status_in "$P/padoque/nested/deep"; assert_in "$OUT" "project: Data Consulting" "nested directory"
+  status_in "$P/padoque/vendor/inner"; assert_in "$OUT" "project: Data Consulting" "nested repository"
+  status_in "$TEST_ROOT_REAL/link-to-bladecp"; assert_in "$OUT" "client: BladeCP" "symlink resolved physically"
+  status_in "$P/opsteam/other"; assert_in "$OUT" "unmapped" "generic Opsteam root needs explicit project"
+  assert_not_in "$OUT" "client:" "no client for the generic root"
+}
+
+test_worktrees_flat_and_grouped_layouts() {
+  local flat="$TEST_HOME/workspaces/old-task"
+  local grouped="$TEST_HOME/workspaces/opsteam/superlogica/new-task"
+  mkdir -p "$flat" "$grouped"
+  git -C "$P/opsteam/superlogica" worktree add -q -b flat "$flat/superlogica"
+  git -C "$P/opsteam/superlogica" worktree add -q -b grouped "$grouped/superlogica"
+  write_manifest "$flat" "$flat/superlogica"
+  write_manifest "$grouped" "$grouped/superlogica"
+  reset_sim
+  sim __manual '{"project_id":21}'
+
+  status_in "$grouped/superlogica"
+  [[ -z "${TEST_TRACK_SHOW:-}" ]] || sed 's/^/# /' "$OUT"
+  assert_in "$OUT" "client: Opsteam" "worktree client"
+  assert_in "$OUT" "project: Superlógica" "worktree project"
+  assert_in "$OUT" "resolved: git worktree" "resolved through the Git common dir"
+  assert_in "$OUT" "timer: running" "running simulated timer"
+  assert_in "$OUT" "Opsteam / Superlógica" "timer project label"
+  status_in "$flat/superlogica"; assert_in "$OUT" "project: Superlógica" "flat layout worktree"
+  status_in "$flat"; assert_in "$OUT" "resolved: task manifest" "flat task root through its manifest"
+  status_in "$grouped"; assert_in "$OUT" "project: Superlógica" "grouped task root through its manifest"
+  sim __reset
+}
+
+test_lookalike_inconsistent_and_mixed_are_unattributed() {
+  status_in "$P/opsteam/superlogica-old"
+  assert_in "$OUT" "unmapped" "look-alike prefix"
+
+  local bad="$TEST_HOME/workspaces/opsteam/superlogica/bad-task"
+  mkdir -p "$bad/superlogica"
+  git -C "$P/opsteam/superlogica" worktree add -q -b bad "$bad/wt"
+  write_manifest "$TEST_HOME/workspaces/elsewhere" "$bad/wt"
+  cp "$TEST_HOME/workspaces/elsewhere/.task-workspace.json" "$bad/.task-workspace.json"
+  status_in "$bad"; assert_in "$OUT" "unmapped (task manifest is inconsistent)" "manifest root differs from its directory"
+
+  local mixed="$TEST_HOME/workspaces/opsteam/mixed-task"
+  mkdir -p "$mixed"
+  git -C "$P/opsteam/superlogica" worktree add -q -b mixed1 "$mixed/a"
+  git -C "$P/padoque" worktree add -q -b mixed2 "$mixed/b"
+  write_manifest "$mixed" "$mixed/a" "$mixed/b"
+  status_in "$mixed"
+  assert_in "$OUT" "unmapped (task root mixes projects or clients)" "mixed root, directory named after a client"
+  assert_not_in "$OUT" "client:" "no attribution for a mixed root"
+}
+
+test_fourth_project_by_configuration_only() {
+  create_repository "$P/fourth"
+  status_in "$P/fourth"; assert_in "$OUT" "unmapped" "unknown before configuration"
+  write_config false '{"root":"~/projects/fourth","client":"Padoque","project":"Fourth","client_id":12,"project_id":25}'
+  status_in "$P/fourth"
+  assert_in "$OUT" "project: Fourth" "fourth project after configuration only"
+  write_config false
+}
+
+test_observation_performs_zero_mutations() {
+  reset_sim
+  write_config false
+  local cmd
+  for cmd in "start" "stop" "pause" "resume" "switch" "add --start 2026-12-03T10:00:00-03:00 --stop 2026-12-03T10:30:00-03:00"; do
+    # shellcheck disable=SC2086
+    run_in "$P/padoque" $cmd
+    [[ $RC -eq 0 || "$cmd" == resume ]] || fail "$cmd exited $RC"
+  done
+  assert_eq 0 "$(mutations)" "no provider mutation in observation"
+  run_in "$P/padoque" start
+  assert_in "$OUT" "observation: would send POST /workspaces/1000/time_entries" "prints the request"
+  assert_in "$OUT" "Consultoria de infraestrutura" "generic description"
+  status_in "$P/padoque"; assert_in "$OUT" "mode: observation" "observation is the default"
+}
+
+test_writing_lifecycle_is_idempotent() {
+  reset_sim
+  write_config true
+  run_in "$P/padoque" start; assert_eq 0 "$RC" "start"
+  run_in "$P/padoque" start; assert_in "$OUT" "already running" "repeat start"
+  assert_eq 1 "$(jq -s '[.[] | select(.method == "POST")] | length' "$REQUEST_LOG")" "single POST after repeated start"
+  jq -s -e '[.[] | select(.method == "POST")][0].body | .duration == -1 and .project_id == 22 and .created_with == "dotfiles-track"' \
+    "$REQUEST_LOG" >/dev/null || fail "start must create a live entry"
+  status_in "$P/padoque"; assert_in "$OUT" "mode: writing" "writing mode"; assert_in "$OUT" "started by track" "owned timer"
+
+  run_in "$P/padoque" pause; assert_in "$OUT" "paused" "pause"
+  run_in "$P/padoque" pause; assert_in "$OUT" "already paused" "repeat pause"
+  assert_eq 1 "$(jq -s '[.[] | select(.method == "PATCH")] | length' "$REQUEST_LOG")" "single stop for a repeated pause"
+  status_in "$P/padoque"; assert_in "$OUT" "manual pause: recorded" "pause is recorded locally"
+
+  sim __manual '{"project_id":23}'
+  run_in "$P/padoque" resume; assert_eq 1 "$RC" "resume refuses with a manual timer"
+  assert_in "$ERR" "leaves it alone" "resume respects a running manual timer"
+  run_in "$P/padoque" stop; assert_eq 1 "$RC" "stop refuses a foreign timer"
+  run_in "$P/padoque" switch --project "Superlógica"; assert_eq 1 "$RC" "switch refuses a foreign timer"
+  assert_eq 1 "$(jq -s '[.[] | select(.method == "PATCH")] | length' "$REQUEST_LOG")" "foreign timer never stopped"
+  reset_sim
+  write_config true
+  run_in "$P/padoque" start
+  run_in "$P/padoque" pause
+  run_in "$P/padoque" resume; assert_in "$OUT" "started Padoque" "resume starts a new entry"
+  run_in "$P/padoque" resume; assert_in "$OUT" "already running" "repeat resume"
+  assert_eq 2 "$(jq -s '[.[] | select(.method == "POST")] | length' "$REQUEST_LOG")" "start + resume, nothing more"
+
+  run_in "$P/padoque" switch --project "Superlógica"; assert_in "$OUT" "started Opsteam / Superlógica" "switch"
+  run_in "$P/padoque" switch --project "Superlógica"; assert_in "$OUT" "already running" "repeat switch"
+  run_in "$P/padoque" stop; assert_in "$OUT" "stopped" "stop"
+  run_in "$P/padoque" stop; assert_in "$OUT" "no timer running" "repeat stop"
+}
+
+test_add_closed_entry_keeps_seconds() {
+  reset_sim
+  write_config true
+  local args=(add --project "Data Consulting" --start 2026-12-03T10:00:07-03:00 --stop 2026-12-03T10:45:52-03:00)
+  run_in "$P/padoque" "${args[@]}"; assert_eq 0 "$RC" "add"
+  run_in "$P/padoque" "${args[@]}"; assert_in "$OUT" "already exists" "repeat add"
+  assert_eq 1 "$(jq -s '[.[] | select(.method == "POST")] | length' "$REQUEST_LOG")" "single closed entry"
+  jq -s -e '[.[] | select(.method == "POST")][0].body
+    | .start == "2026-12-03T13:00:07Z" and .stop == "2026-12-03T13:45:52Z" and .duration == 2745' \
+    "$REQUEST_LOG" >/dev/null || fail "closed entry must keep exact seconds"
+  run_in "$P/padoque" add --project "Data Consulting" --start 2026-12-03T10:00:00 --stop 2026-12-03T11:00:00
+  assert_eq 1 "$RC" "naive time refused"
+}
+
+test_failures_are_reported_and_token_never_leaks() {
+  write_config true
+  reset_sim
+  # Token absent from stdout, stderr, state, and the process arguments while a request is in flight.
+  sim "__delay?s=1.5"
+  run_in "$P/padoque" start &
+  local pid_wait=$!
+  sleep 0.5
+  # shellcheck disable=SC2009
+  ps -ww -eo args | grep -F "$TOKEN" | grep -v grep && fail "token visible in process arguments"
+  wait "$pid_wait" || true
+  sim "__delay?s=0"
+  run_in "$P/padoque" status
+  run_in "$P/padoque" start
+  [[ -f "$STATE_FILE" ]] || fail "state file missing after start"
+  local f
+  for f in "$OUT" "$ERR" "$STATE_FILE" "$SECURITY_LOG"; do assert_not_in "$f" "$TOKEN" "token leaked into $f"; done
+  assert_in "$SECURITY_LOG" "find-generic-password -s svc-generic -a acct-generic -w" "keychain entry uses the generic description"
+
+  rm "$TOKEN_FILE"
+  run_in "$P/padoque" status
+  assert_in "$OUT" "timer: unavailable (credential unavailable)" "credential unavailable"
+  printf '%s\n' "$TOKEN" >"$TOKEN_FILE"
+
+  TRACK_API_BASE_OVERRIDE="http://127.0.0.1:1/api/v9" run_in "$P/padoque" status
+  assert_in "$OUT" "timer: unavailable (provider unreachable)" "provider unreachable"
+  TRACK_API_BASE_OVERRIDE="https://example.com/api/v9" run_in "$P/padoque" start
+  assert_eq 1 "$RC" "non-loopback override refused for start path"
+  assert_in "$ERR" "only a loopback host" "non-loopback override refused"
+  assert_not_in "$ERR" "example.com" "refusal does not echo the URL"
+}
+
+test_skill_and_example_ship_with_the_cli() {
+  assert_in "$SKILL_SOURCE" "name: track" "skill name"
+  local cmd
+  for cmd in status start pause resume switch stop add setup; do assert_in "$SKILL_SOURCE" "track $cmd" "skill documents $cmd"; done
+  jq -e '.projects | length >= 3' "$EXAMPLE_CONFIG" >/dev/null || fail "example map"
+  [[ "$(jq -r '[.. | numbers] | max' "$EXAMPLE_CONFIG")" -lt 4000000 ]] || fail "example must hold placeholder IDs only"
+}
+
+run_test() {
+  CURRENT_TEST="$1"
+  TEST_NUMBER=$((TEST_NUMBER + 1))
+  "$2"
+  printf 'ok %s - %s\n' "$TEST_NUMBER" "$CURRENT_TEST"
+}
+
+run_test "A01 setup previews three links by ID and preserves hooks across two runs" test_setup_validates_ids_and_preserves_hooks
+run_test "A01 ambiguous, missing, archived and diverging links are inactive" test_setup_flags_ambiguous_missing_archived_inactive
+run_test "A02 roots, nested repository, symlink and generic root" test_roots_nested_symlink
+run_test "A02 worktrees resolve in flat and grouped layouts; status shows the simulated timer" test_worktrees_flat_and_grouped_layouts
+run_test "A02 look-alike prefix, inconsistent manifest and mixed root stay unattributed" test_lookalike_inconsistent_and_mixed_are_unattributed
+run_test "A02 a fourth project needs configuration only" test_fourth_project_by_configuration_only
+run_test "observation mode records zero provider mutations" test_observation_performs_zero_mutations
+run_test "A11 start, pause, resume, switch and stop are idempotent and respect manual timers" test_writing_lifecycle_is_idempotent
+run_test "A11 closed entry keeps the exact seconds and a repeat leaves one entry" test_add_closed_entry_keeps_seconds
+run_test "failures are reported; the token stays out of output, state and arguments" test_failures_are_reported_and_token_never_leaks
+run_test "skill and example map ship with the CLI" test_skill_and_example_ship_with_the_cli
+
+printf '1..%s\n' "$TEST_NUMBER"
