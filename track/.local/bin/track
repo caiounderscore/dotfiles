@@ -128,8 +128,22 @@ def load_state():
     return state
 
 
+def new_pending(state):
+    """Marks the uncertain windows not yet announced and returns how many: one notice per window, however often it is seen."""
+    try:
+        ids = [wid_of(w) for w in (state.get("activity") or {}).get("uncertain", [])]
+    except (KeyError, TypeError, AttributeError):
+        return 0
+    seen = state.get("notified") or []
+    fresh = [i for i in dict.fromkeys(ids) if i not in seen]
+    if fresh:
+        state["notified"] = (seen + fresh)[-200:]
+    return len(fresh)
+
+
 def save_state(state):
     path = state_path()
+    fresh = new_pending(state)
     directory = os.path.dirname(path)
     os.makedirs(directory, mode=0o700, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=directory, prefix=".state-")  # mode 0600
@@ -143,6 +157,8 @@ def save_state(state):
         with contextlib.suppress(OSError):
             os.unlink(tmp)
         raise
+    if fresh:  # after the write: a crash in between loses a notice rather than repeating one
+        notify("track: %d item(s) to review (track review)" % fresh)
 
 
 @contextlib.contextmanager
@@ -944,7 +960,7 @@ def take_spool(state):
     return files, events
 
 
-def signal_action(ev):
+def signal_action(ev, auto=True):
     t = at(ev["t"])
     by = {"source": ev["source"], "kind": ev["kind"]}
     if ev.get("session"):
@@ -957,6 +973,8 @@ def signal_action(ev):
             pid = ev["pid"]
             if ev.get("doubt"):
                 note_candidate(act, t, pid, by, ev["doubt"])
+            elif not auto and (act.get("interval") or {}).get("project_id") != pid:  # disabled: only the open interval goes on
+                note_candidate(act, t, pid, by, "automation disabled")
             elif act.get("focus_unreadable"):
                 note_candidate(act, t, pid, by, "focus-unreadable")
             elif (act.get("focus") or {}).get("phase") in FOCUS_HOLD:
@@ -976,7 +994,7 @@ def run_events(cfg, state, live=None, final=None):
     events = sorted(spooled + ([live] if live else []), key=lambda e: e["t"])
     changed = False
     for i, ev in enumerate(events):
-        changed |= evolve(cfg, state, at(ev["t"]), signal_action(ev), focus=final is None and i == len(events) - 1)
+        changed |= evolve(cfg, state, at(ev["t"]), signal_action(ev, state.get("auto", True) is not False), focus=final is None and i == len(events) - 1)
     if final:
         changed |= evolve(cfg, state, final[0], final[1])
     if spooled:
@@ -1471,6 +1489,12 @@ def cmd_auto(cfg, args):
     state["auto"] = args.mode == "enable"
     save_state(state)
     print("automatic publishing %sd; track sync still works by hand" % args.mode)
+    if args.mode == "disable":
+        iv = (state.get("activity") or {}).get("interval")
+        print("automatic starts: off; manual entries and items to review are untouched")
+        if iv:
+            print("in progress: %s since %s stays local when it closes; track sync or track auto enable publishes it"
+                  % (label(cfg, iv["project_id"]), local_time(cfg, iv["start"])))
     return 0
 
 
@@ -2188,16 +2212,61 @@ def cmd_allowance(cfg, args):
     total = done + est
     with state_lock():  # recorded before it is shown: a crash in between loses a notice rather than repeating one
         state = load_state()
+        state.setdefault("allowance_cache", {})[str(a["client_id"])] = {"month": month, "done": done, "allowed": allowed,
+                                                                       "at": utc(t)}  # the indicator never asks the provider
         seen = state.setdefault("allowance_notices", [])
         fresh = [x for x in limits if total * 100 >= x * allowed and "%s|%s|%d" % (a["client_id"], month, x) not in seen]
         seen += ["%s|%s|%d" % (a["client_id"], month, x) for x in fresh]
-        if fresh:
-            save_state(state)
+        save_state(state)
     for x in fresh:
         line = "franquia %s em %s atingiu %d%% (%s de %s%s)" % (client, month, x, fmt_dur(total), fmt_dur(allowed),
                                                                "; inclui estimativa local nao confirmada" if est else "")
         print("aviso: " + line)
         notify(line)
+    return 0
+
+
+def short(secs):
+    h, m = secs // 3600, secs % 3600 // 60
+    return ("%dh%02d" % (h, m) if m else "%dh" % h) if h else "%dm" % m
+
+
+def cmd_indicator(cfg, args):
+    """One prompt line from the state file alone: no lock, no provider, no Git. A fault prints nothing, so the prompt is
+    never delayed or broken."""
+    try:
+        state, t = load_state(), now()
+        act, ext, acc = state.get("activity") or {}, state.get("external") or {}, state.get("access") or {}
+        iv, auto = act.get("interval"), state.get("auto", True) is not False
+        if ext.get("kind"):
+            head = "%s timer %s manual" % ("manual" if ext["kind"] == "manual" else "onsite", short(int((t - at(ext["since"])).total_seconds())))
+        elif iv:
+            entry = next((e for e in cfg["projects"] if e.get("project_id") == iv["project_id"]), {})
+            head = "%s %s %s %s %s" % ("local" if writing(cfg) else "observing", label(cfg, iv["project_id"]),
+                                      modality_of(cfg, entry)[0] or "-", short(int((t - at(iv["start"])).total_seconds())),
+                                      "auto" if auto else "auto-off")
+            cache = (state.get("allowance_cache") or {}).get(str(entry.get("client_id")))
+            if cache and cache["month"] == t.astimezone(report_tz(cfg)).strftime("%Y-%m"):
+                head += " | %s of %s (cache %s)" % (short(cache["done"]), short(cache["allowed"]),
+                                                    short(int((t - at(cache["at"])).total_seconds())))
+        else:
+            head = "stopped"
+        out = ["track " + head]
+        review = len(act.get("uncertain", []))
+        if review:
+            out.append("review %d" % review)
+        unsent = len([c for c in closed_items(state) if "sent" not in c])
+        if not writing(cfg):
+            out.append("sync off")
+        elif acc.get("cause") in ("credential", "keychain"):
+            out.append("sync NEEDS YOU (%s)" % acc["cause"])
+        elif acc:
+            out.append("sync retrying (%s)" % clean(acc.get("cause")))
+        else:
+            out.append("sync %s" % ("%d unsent" % unsent if unsent else "ok"))
+        print(" | ".join(out))
+    except (Fail, KeyError, TypeError, ValueError, AttributeError, OverflowError, OSError):
+        pass
     return 0
 
 
@@ -2258,6 +2327,7 @@ def main(argv):
     ap2 = sub.add_parser("auto", help="turn the automatic publishing that follows a transition on or off")
     ap2.add_argument("mode", choices=["enable", "disable"])
     ap2.set_defaults(fn=cmd_auto)
+    sub.add_parser("indicator", help="one local line for the prompt: reads the state file only").set_defaults(fn=cmd_indicator)
     gp = sub.add_parser("signal", help="hook entry point: records one activity signal locally")
     gp.add_argument("--source", required=True, choices=SIGNAL_SOURCES)
     gp.add_argument("--kind", required=True, choices=SIGNAL_KINDS)
@@ -2311,6 +2381,11 @@ def main(argv):
                 note_lost()  # corrupt state or map, a removed directory: counted, shown by track status
                 print("track: signal not recorded (%s)" % err, file=sys.stderr)
                 return 1
+        if args.cmd == "indicator":
+            try:
+                return cmd_indicator(load_config(), args)
+            except Fail:
+                return 0  # no map: nothing to show, nothing to say in a prompt
         cfg = load_config()
         if args.cmd in MUTATING:
             with state_lock():

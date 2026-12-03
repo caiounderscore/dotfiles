@@ -3079,4 +3079,120 @@ run_test "pause and stop do not wait for the detached sync" test_pause_and_stop_
 run_test "the 402 hold survives a restart and stops the background sync" test_the_quota_hold_survives_a_restart_and_stops_the_background_sync
 run_test "no automatic PUT or DELETE anywhere in the suite" test_no_automatic_put_or_delete_in_the_whole_suite
 
+# ---------------------------------------------------------------- indicator and pilot controls (ticket 08)
+
+indicator_at() { TRACK_NOW_T="$(tstamp "$1")" run_in "$P/padoque" indicator; assert_eq 0 "$RC" "the indicator always exits 0"; }
+
+test_indicator_distinguishes_every_state_and_never_reaches_out() {
+  reset_sim
+  write_config false
+  local tab=/dev/ttys071 payload="$TEST_ROOT_REAL/indicator-payload.json" before_requests before_keychain
+  before_requests=$(request_count)
+  before_keychain=$(wc -l <"$SECURITY_LOG")
+  indicator_at 10:00:00
+  assert_line "$OUT" "track stopped | sync off" "no state: stopped"
+
+  jq -nc --arg p "$MARK_PROMPT $MARK_COMMAND" --arg cwd "$P/padoque" \
+    '{session_id: "s-9", cwd: $cwd, hook_event_name: "UserPromptSubmit", prompt: $p}' >"$payload"
+  SIG_STDIN="$payload" sig 10:00:00 claude prompt "$tab"
+  indicator_at 11:05:00
+  assert_line "$OUT" "track observing Padoque / Data Consulting - 1h05 auto | sync off" "a local interval in observation"
+  assert_markers_absent
+
+  write_state '{"external":{"kind":"manual","since":"2026-12-03T13:00:00Z","reason":"t"},"activity":{"uncertain":[{"start":"2026-12-03T12:00:00Z","end":"2026-12-03T12:30:00Z","reason":"idle","project_id":22,"other_project_ids":[]}]}}'
+  indicator_at 10:30:00
+  assert_line "$OUT" "track manual timer 30m manual | review 1 | sync off" "a manual timer and a pending review"
+
+  write_state '{"activity":{"uncertain":[{"start":"2026-12-03T12:00:00Z","end":"2026-12-03T12:30:00Z","reason":"idle","project_id":22,"other_project_ids":[]}]}}'
+  indicator_at 10:30:00
+  assert_line "$OUT" "track stopped | review 1 | sync off" "stopped with a pending review"
+
+  write_config true
+  write_state '{"access":{"cause":"credential","since":"2026-12-03T13:00:00Z"}}'
+  indicator_at 10:30:00
+  assert_line "$OUT" "track stopped | sync NEEDS YOU (credential)" "a failure that needs the person"
+  write_state '{"access":{"cause":"network","since":"2026-12-03T13:00:00Z"}}'
+  indicator_at 10:30:00
+  assert_line "$OUT" "track stopped | sync retrying (network)" "a failure that heals alone"
+  write_state '{"activity":{"closed":[{"project_id":22,"start":"2026-12-03T13:00:00Z","end":"2026-12-03T14:00:00Z","reason":"idle"}]}}'
+  indicator_at 10:30:00
+  assert_line "$OUT" "track stopped | sync 1 unsent" "a closed interval waiting to be published"
+
+  write_state 'not json'
+  indicator_at 10:30:00
+  assert_eq "" "$(<"$OUT")" "a corrupt state prints nothing"
+  assert_eq "$before_requests" "$(request_count)" "the indicator never calls the provider"
+  assert_eq "$before_keychain" "$(wc -l <"$SECURITY_LOG")" "the Keychain is never read"
+  write_config false
+}
+
+test_indicator_shows_the_cached_allowance_with_its_age() {
+  allowance_config
+  local tab=/dev/ttys072 before
+  row 22 2026-12-02T13:00:00Z 2026-12-02T19:30:00Z | seed_rows  # 6h30 confirmed
+  allowance_at 2026-12-10T15:00:00Z
+  assert_line "$OUT" "Consumido (confirmado): 6h30m00s (65.0%)" "the fixture"
+  TRACK_NOW_T=2026-12-10T15:00:00Z TRACK_TAB_T="$tab" TRACK_FOREGROUND_T="{\"status\":\"ok\",\"tab\":\"$tab\"}" \
+    run_in "$P/padoque" signal --source zsh --kind command </dev/null
+  before=$(request_count)
+  TRACK_NOW_T=2026-12-10T15:20:00Z run_in "$P/padoque" indicator
+  assert_line "$OUT" "track local Padoque / Data Consulting - 20m auto | 6h30 of 10h (cache 20m) | sync ok" "6h30 of 10h from the cache"
+  assert_eq "$before" "$(request_count)" "the figure came from the state file, not the provider"
+  TRACK_NOW_T=2027-01-02T15:00:00Z run_in "$P/padoque" indicator
+  assert_not_in "$OUT" " of " "a figure of another month is not shown"
+}
+
+test_a_repeated_pending_item_gives_one_notice() {
+  reset_sim
+  write_config false
+  : >"$NOTIFY_LOG"
+  alternate_for_an_hour
+  assert_eq 1 "$(state_q '.activity.uncertain | length')" "the alternation left one window"
+  assert_eq 1 "$(notified)" "one notice for the window"
+  assert_in "$NOTIFY_LOG" "1 item(s) to review" "the notice says what to do"
+  assert_not_in "$NOTIFY_LOG" "padoque" "no project or command text in the notice"
+  sig 10:00:00 zsh command /dev/ttys061
+  status_at 10:05:00
+  review_at 10:06:00
+  assert_eq 1 "$(notified)" "the same pending item never repeats its notice"
+}
+
+test_auto_disable_stops_new_starts_names_the_destination_and_keeps_manual_and_pending() {
+  reset_sim
+  write_report_config '[]'
+  local tab=/dev/ttys073 entries
+  row 21 2026-12-03T05:00:00Z 2026-12-03T05:30:00Z | seed_rows  # a manual entry made by hand
+  entries=$(sim_entries | jq -c .)
+  sig 10:00:00 zsh command "$tab"
+  write_state "$(jq -c '.activity.uncertain = [{start: "2026-12-03T08:00:00Z", end: "2026-12-03T08:30:00Z", reason: "idle", project_id: 22, other_project_ids: []}]' "$STATE_FILE")"
+  TRACK_NOW_T="$(tstamp 10:02:00)" run_in "$P/padoque" auto disable
+  assert_eq 0 "$RC" "disable exit"
+  assert_in "$OUT" "automatic starts: off; manual entries and items to review are untouched" "the effect is stated"
+  assert_in "$OUT" "in progress: Padoque / Data Consulting since 10:00:00 stays local when it closes" "where the open interval goes"
+  indicator_at 10:02:30
+  assert_in "$OUT" "auto-off" "the indicator shows the disabled state"
+  SIG_DIR="$P/bladecp" sig 10:03:00 zsh command /dev/ttys074
+  assert_eq 22 "$(state_q '.activity.interval.project_id')" "another project does not take over"
+  assert_eq '["automation disabled"]' "$(state_q '[.activity.candidates[].reason]')" "its action is a zero-hour candidate"
+  sig 10:05:00 zsh command "$tab"
+  assert_eq '"2026-12-03T13:05:00Z"' "$(state_q '.activity.interval.last')" "the open interval goes on"
+  sig 10:06:00 zsh exit "$tab"
+  assert_eq 1 "$(state_q '.activity.closed | length')" "the interval closed locally"
+  sig 11:00:00 zsh command "$tab"
+  no_interval || fail "disabled: a new automatic start opened an interval"
+  assert_eq 1 "$(state_q '.activity.uncertain | length')" "the pending item is kept"
+  assert_eq 0 "$(mutations)" "nothing was sent while disabled"
+  assert_eq "$entries" "$(sim_entries | jq -c .)" "the manual entry is untouched"
+  TRACK_NOW_T="$(tstamp 11:05:00)" run_in "$P/padoque" auto enable
+  sig 11:10:00 zsh command "$tab"
+  assert_eq 22 "$(state_q '.activity.interval.project_id')" "enabled again: the next action starts an interval"
+  assert_eq 1 "$(state_q '.activity.closed | length')" "the closed interval is kept"
+  assert_eq 1 "$(state_q '[.activity.uncertain[] | select(.start == "2026-12-03T08:00:00Z")] | length')" "the pending item is still there"
+}
+
+run_test "A15 the indicator tells local, manual, stopped, review and sync failure apart, from the state file alone" test_indicator_distinguishes_every_state_and_never_reaches_out
+run_test "A15 the Padoque indicator shows 6h30 of 10h from the cached figure with its age" test_indicator_shows_the_cached_allowance_with_its_age
+run_test "A15 a repeated pending item gives one notice" test_a_repeated_pending_item_gives_one_notice
+run_test "A15 auto disable stops new starts, names where the open interval goes and keeps manual entries and pending items" test_auto_disable_stops_new_starts_names_the_destination_and_keeps_manual_and_pending
+
 printf '1..%s\n' "$TEST_NUMBER"

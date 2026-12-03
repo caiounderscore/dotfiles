@@ -18,3 +18,19 @@ _track_zshexit() { _track_signal exit; }
 
 add-zsh-hook preexec _track_preexec
 add-zsh-hook zshexit _track_zshexit
+
+# Right-prompt indicator: one local line from `track indicator` (state file only: no provider, no Git). Refreshed at
+# most every 5 seconds and never fatal: any failure leaves the segment empty. `%` is doubled so a label cannot
+# inject prompt escapes.
+zmodload -F zsh/datetime p:EPOCHSECONDS 2>/dev/null
+typeset -g _track_display="" _track_at=0
+_track_precmd() {
+  (( EPOCHSECONDS - _track_at >= 5 )) || return 0
+  _track_at=$EPOCHSECONDS
+  local line
+  line="$("$HOME/.local/bin/track" indicator 2>/dev/null)" || line=""
+  _track_display="${line//\%/%%}${line:+ }"
+  return 0
+}
+add-zsh-hook precmd _track_precmd
+RPROMPT='%F{245}${_track_display}%f'"$RPROMPT"
