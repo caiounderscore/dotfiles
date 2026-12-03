@@ -114,7 +114,8 @@ entries, nxt = [], [1]
 st = {}
 
 def reset():
-    st.update(delay=0.0, clock=None, drop=False, failpost=False, force=None, garbage=False, projloop=0)
+    st.update(delay=0.0, clock=None, drop=False, failpost=False, force=None, garbage=False, projloop=0,
+              week=1, pagesize=0, failpage=0)
 reset()
 
 def now():
@@ -148,6 +149,16 @@ class H(BaseHTTPRequestHandler):
                      stop=None, duration=-1, created_with="mobile", tags=[])
             if not body.get("noid"): e["id"] = nxt[0]; nxt[0] += 1
             entries.append(e)
+        elif path == "/__week": st["week"] = int(q["d"][0])
+        elif path == "/__pagesize": st["pagesize"] = int(q["n"][0])
+        elif path == "/__failpage": st["failpage"] = int(q["n"][0])
+        elif path == "/__seed":  # closed entries given as a JSON list
+            for e in body:
+                x = dict(workspace_id=WID, duration=0, created_with="seed", tags=[]); x.update(e); x["id"] = nxt[0]
+                entries.append(x); nxt[0] += 1
+        elif path == "/__edit":  # a correction made at the provider
+            for e in entries:
+                if e["id"] == body["id"]: e.update(body)
         elif path == "/__entries": return self.reply(200, entries)
         self.reply(200, {})
     def handle_any(self, method):
@@ -175,7 +186,16 @@ class H(BaseHTTPRequestHandler):
                 return self.reply(code, "x", hdr)
             if st["garbage"]: return self.reply(200, None, raw=b"<html>not json")
             return self.reply(200, next((e for e in entries if e["stop"] is None), None))
-        if p == "/me/time_entries" and method == "GET": return self.reply(200, entries)
+        if p == "/me" and method == "GET": return self.reply(200, dict(id=7, default_workspace_id=WID, beginning_of_week=st["week"]))
+        if p == "/me/time_entries" and method == "GET":
+            rows = entries
+            if "start_date" in q:  # selected by start, like the provider
+                rows = [e for e in rows if q["start_date"][0] <= e["start"] <= q["end_date"][0]]
+            if st["pagesize"] and "page" in q:
+                page = int(q["page"][0])
+                if page == st["failpage"]: return self.reply(500, "no")
+                rows = rows[(page - 1) * st["pagesize"]:page * st["pagesize"]]
+            return self.reply(200, rows)
         if p == f"/workspaces/{WID}/time_entries" and method == "POST":
             if st["failpost"]: st["failpost"] = False; return self.reply(500, "no")
             e = dict(body, id=nxt[0]); nxt[0] += 1
@@ -711,6 +731,156 @@ test_package_holds_only_the_script() {
   assert_eq track "$(ls -A "$SOURCE_REPO/track/.local/bin")" "no bytecode inside the package"
 }
 
+# ---------------------------------------------------------------- reports
+
+# write_report_config RATES_JSON: writing enabled on purpose, to prove reports never mutate.
+write_report_config() {
+  write_config true
+  jq --argjson rates "$1" '.timezone = "America/Sao_Paulo" | .rates = $rates' "$CONFIG_FILE" >"$CONFIG_FILE.new" \
+    && mv "$CONFIG_FILE.new" "$CONFIG_FILE"
+}
+readonly RATES_OPSTEAM='[{"client_id":11,"modality":"onsite","hourly":"300.00","from":"2026-01-01","to":null},
+  {"client_id":11,"modality":"remote","hourly":"240.00","from":"2026-01-01","to":null}]'
+seed() { sim __seed "$1"; }
+# row PROJECT_ID START STOP [TAG]
+row() { jq -nc --argjson p "$1" --arg a "$2" --arg b "$3" --arg t "${4:-}" \
+  '{project_id: $p, start: $a, stop: $b, tags: (if $t == "" then [] else [$t] end)}'; }
+rows() { jq -sc . ; }
+report() { run_in "$P/padoque" report "$@"; }
+
+seed_opsteam_visits() {
+  { row 21 2026-11-27T15:00:00Z 2026-11-28T02:00:00Z onsite
+    row 21 2026-11-28T12:10:00Z 2026-11-29T01:00:00Z onsite
+    row 21 2026-11-29T13:00:00Z 2026-11-29T20:08:00Z onsite
+    row 21 2026-11-30T13:30:00Z 2026-11-30T14:50:00Z remote; } | rows >"$TEST_ROOT_REAL/seed.json"
+  seed "$(<"$TEST_ROOT_REAL/seed.json")"
+}
+
+test_a12_mirror_and_internal_report() {
+  reset_sim
+  write_report_config "$RATES_OPSTEAM"
+  seed_opsteam_visits
+  report espelho --client Opsteam --from 2026-11-27 --to 2026-11-30
+  assert_eq 0 "$RC" "mirror exit"
+  assert_in "$OUT" "Subtotal presencial: 30h58m00s" "on-site subtotal"
+  assert_in "$OUT" "Subtotal remoto: 1h20m00s" "remote subtotal"
+  assert_in "$OUT" "Total: 32h18m00s" "total"
+  assert_in "$OUT" "27/11/2026  Superlógica  presencial  12:00:00-23:00:00  11h00m00s" "row with real hours"
+  assert_not_in "$OUT" "R\$" "the mirror shows no money"
+  assert_not_in "$OUT" "/h" "the mirror shows no rate"
+  assert_not_in "$OUT" "arifa" "the mirror shows no rate section"
+  report interno --client Opsteam --from 2026-11-27 --to 2026-11-30
+  assert_in "$OUT" "Total: 32h18m00s" "internal total"
+  assert_in "$OUT" "R\$ 9.290,00" "on-site fees"
+  assert_in "$OUT" "R\$ 320,00" "remote fees"
+  assert_in "$OUT" "Honorários confirmados: R\$ 9.610,00" "confirmed fees"
+  assert_in "$OUT" "R\$ 300,00/h" "internal shows the rate"
+
+  # A running timer is listed outside the confirmed total.
+  sim __manual "{\"project_id\":21,\"start\":\"$(iso_add now -600)\"}"
+  report espelho --from 2020-01-01 --to 2099-12-31
+  assert_in "$OUT" "Total: 32h18m00s" "an open timer does not change the confirmed total"
+  assert_in "$OUT" "Em aberto (fora do total confirmado):" "open timer is listed apart"
+
+  # Visit 09h-12h with an agreed 15 minute break: two entries; the Mac sleeping is invisible to reports.
+  reset_sim
+  { row 21 2026-12-02T12:00:00Z 2026-12-02T13:30:00Z onsite
+    row 21 2026-12-02T13:45:00Z 2026-12-02T15:00:00Z onsite; } | rows >"$TEST_ROOT_REAL/seed.json"
+  seed "$(<"$TEST_ROOT_REAL/seed.json")"
+  report espelho --day 2026-12-02
+  assert_in "$OUT" "Total: 2h45m00s" "visit with a break"
+  assert_eq 0 "$(mutations)" "reports send GET requests only"
+  assert_eq 0 "$(jq -s '[.[] | select(.path | test("^/api/v9/me(/time_entries)?(\\?|$)") | not)] | length' "$REQUEST_LOG")" \
+    "reports read only the user's own entries"
+}
+
+test_a12_missing_rate_period_and_classification() {
+  reset_sim
+  write_report_config '[{"client_id":11,"modality":"onsite","hourly":"300.00","from":"2026-01-01","to":"2026-11-28"},
+    {"client_id":12,"modality":"remote","hourly":"1.00","from":"2026-01-01","to":null}]'
+  seed_opsteam_visits
+  { row 21 2026-11-30T16:00:00Z 2026-11-30T16:10:00Z
+    jq -nc '{project_id: 21, start: "2026-11-30T17:00:00Z", stop: "2026-11-30T17:20:00Z", tags: ["remote", "onsite"]}'
+    row 22 2026-11-30T18:00:00Z 2026-11-30T18:00:18Z remote; } | rows >"$TEST_ROOT_REAL/seed.json"
+  seed "$(<"$TEST_ROOT_REAL/seed.json")"
+  report interno --from 2026-11-27 --to 2026-11-30
+  assert_in "$OUT" "Para classificar" "unclassified entries are listed"
+  assert_in "$OUT" "sem tag de modalidade" "missing tag"
+  assert_in "$OUT" "tags de modalidade conflitantes" "conflicting tags"
+  assert_in "$OUT" "Subtotal presencial: 30h58m00s" "unclassified time stays out of the modality subtotals"
+  assert_in "$OUT" "Subtotal remoto: 1h20m18s" "only the tagged remote time"
+  assert_in "$OUT" "R\$ 7.150,00" "rate valid on the day of each entry"
+  assert_in "$OUT" "presencial: 7h08m00s sem tarifa vigente = valor pendente" "entry after the rate expired is pending"
+  assert_in "$OUT" "remoto: 1h20m00s sem tarifa vigente = valor pendente" "missing rate leaves the value pending"
+  assert_in "$OUT" "R\$ 0,01" "half-up to the cent per subtotal"
+  assert_in "$OUT" "Honorários confirmados: R\$ 7.150,01" "pending values are outside the confirmed total"
+}
+
+test_a14_pages_filters_correction_and_clipping() {
+  reset_sim
+  write_report_config "$RATES_OPSTEAM"
+  sim "__pagesize?n=40"
+  python3 - <<'PY' >"$TEST_ROOT_REAL/seed.json"
+import json
+from datetime import datetime, timedelta
+F = "%Y-%m-%dT%H:%M:%SZ"
+def e(pid, a, mins, tag=None):
+    return dict(project_id=pid, start=a.strftime(F), stop=(a + timedelta(minutes=mins)).strftime(F), tags=[tag] if tag else [])
+rows = [e(23, datetime(2026, 11, 10, 13) + timedelta(minutes=10 * i), 10) for i in range(45)]  # 45 x 10 min, BladeCP
+rows.append(e(23, datetime(2026, 12, 1, 2, 50), 20))                                          # 23h50 -> 00h10 local
+rows += [e(21, datetime(2026, 11, 12, 13 + 2 * i), 60, "onsite") for i in range(3)]           # Opsteam, 3 x 1h
+rows += [e(22, datetime(2026, 11, 13, 13 + i), 30, "remote") for i in range(2)]               # Padoque, 2 x 30 min
+print(json.dumps(rows))
+PY
+  seed "$(<"$TEST_ROOT_REAL/seed.json")"
+  assert_eq 51 "$(sim_entries | jq length)" "51 seeded entries"
+
+  report bladecp --month 2026-11
+  assert_eq 0 "$RC" "month report exit"
+  assert_in "$OUT" "Entradas consideradas: 51" "every eligible id appears once across two pages"
+  assert_in "$OUT" "Total: 11h40m00s" "month total"
+  assert_eq 3 "$(jq -s '[.[] | select(.path | test("^/api/v9/me/time_entries\\?"))] | length' "$REQUEST_LOG")" "two pages and the empty page that ends the walk"
+  assert_not_in "$OUT" "R\$" "the BladeCP report never shows money"
+  assert_in "$OUT" "10/11/2026  Platform Engineering  7h30m00s" "time by day and project"
+  report bladecp --month 2026-12
+  assert_in "$OUT" "Total: 0h10m00s" "the crossing entry gives ten minutes to December"
+  report bladecp --month 2026-11 --client BladeCP
+  assert_in "$OUT" "Total: 7h40m00s" "the crossing entry gives ten minutes to November"
+  assert_in "$OUT" "Entradas consideradas: 46" "client filter"
+  report bladecp --month 2026-11 --project "Data Consulting"
+  assert_in "$OUT" "Total: 1h00m00s" "project filter"
+
+  # A correction made at the provider shows up in the next query.
+  local id
+  id=$(sim_entries | jq '[.[] | select(.project_id == 22)][0].id')
+  sim __edit "{\"id\":$id,\"stop\":\"2026-11-13T13:45:00Z\"}"
+  report bladecp --month 2026-11 --project "Data Consulting"
+  assert_in "$OUT" "Total: 1h15m00s" "the corrected entry is reported"
+  assert_in "$OUT" "Entradas consideradas: 2" "still one row per id"
+
+  # Incomplete query: the second page fails.
+  sim "__failpage?n=2"
+  report bladecp --month 2026-11
+  assert_eq 2 "$RC" "an incomplete report exits 2"
+  assert_in "$OUT" "RELATÓRIO INCOMPLETO" "incompleteness is flagged"
+  assert_in "$OUT" "Entradas consideradas: 40" "only the first page was read"
+  assert_eq 0 "$(mutations)" "reports send GET requests only"
+}
+
+test_a14_week_follows_the_track_preference() {
+  reset_sim
+  write_report_config "$RATES_OPSTEAM"
+  seed_opsteam_visits
+  sim "__week?d=1"
+  report espelho --week 2026-11-30
+  assert_in "$OUT" "Período: 30/11/2026 a 06/12/2026" "week starting Monday"
+  assert_in "$OUT" "Total: 1h20m00s" "Monday week"
+  sim "__week?d=0"
+  report espelho --week 2026-11-30
+  assert_in "$OUT" "Período: 29/11/2026 a 05/12/2026" "week starting Sunday"
+  assert_in "$OUT" "Total: 8h28m00s" "Sunday week"
+  assert_eq 0 "$(mutations)" "reports send GET requests only"
+}
 
 run_test() {
   CURRENT_TEST="$1"
@@ -744,5 +914,9 @@ run_test "fix 13 pagination stops on a repeated page" test_project_pagination_st
 run_test "fix 14 add refuses empty and future periods" test_add_refuses_empty_and_future_periods
 run_test "fix 15 status shows the age of a manual pause" test_status_shows_the_age_of_a_manual_pause
 run_test "fix 16 the package holds only the script" test_package_holds_only_the_script
+run_test "A12 mirror shows hours without rates; internal adds the fees; a break keeps 2h45m00s" test_a12_mirror_and_internal_report
+run_test "A12 missing rates stay pending, rates follow their validity, unclassified entries are listed" test_a12_missing_rate_period_and_classification
+run_test "A14 two pages, filters, a correction, month clipping, incomplete flag, BladeCP time only" test_a14_pages_filters_correction_and_clipping
+run_test "A14 the week follows the Track preference" test_a14_week_follows_the_track_preference
 
 printf '1..%s\n' "$TEST_NUMBER"

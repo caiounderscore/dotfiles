@@ -1,6 +1,6 @@
 ---
 name: track
-description: Query and control the Toggl Track timer for the current workspace through the `track` CLI. Use when the user asks which client or project the current path maps to, what timer is running, or to start, pause, resume, switch, stop or add a time entry.
+description: Query and control the Toggl Track timer for the current workspace through the `track` CLI. Use when the user asks which client or project the current path maps to, what timer is running, to start, pause, resume, switch, stop or add a time entry, or to generate the Opsteam mirror, the internal fee report or the BladeCP time allocation.
 ---
 
 # Track
@@ -16,8 +16,11 @@ Run the `track` CLI (installed at `~/.local/bin/track`); never call the Toggl AP
 | `track switch --project <name>` | Stops the timer started by `track`, then starts the other project. |
 | `track stop` | Stops the timer started by `track`. |
 | `track add --project <name> --start <ISO> --stop <ISO>` | Creates a closed entry with exactly those times; both need a UTC offset. |
+| `track report <espelho/interno/bladecp> <period> [--client X] [--project Y]` | Read-only report from the user's own Track entries, clipped to the period in the map's timezone. Period: `--day D`, `--week D`, `--month YYYY-MM` or `--from D --to D`. `espelho` is client-facing and never shows rates or money; `interno` adds the map's rates and fees in BRL; `bladecp` shows time by day and project only. Exit 2 means the query was incomplete. |
 
 Rules:
+
+- Reports send GET requests only. Modality comes from the entry's tag; entries with a missing or conflicting tag are listed for classification, and a missing rate leaves its value pending. Pending and running items are listed apart from the confirmed total. Never paste `interno` output into a client deliverable.
 
 - Observation is the default. Unless the private map sets `"writing": true`, mutating commands print what they would send and change nothing. Say so when you report their output.
 - A timer that `track` did not start is never stopped, adopted or switched. If a command refuses for that reason, report it and let the user decide.

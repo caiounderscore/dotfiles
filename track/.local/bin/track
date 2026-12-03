@@ -20,13 +20,17 @@ import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, time as dtime, timedelta, timezone
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from zoneinfo import ZoneInfo
 
 DEFAULT_BASE = "https://api.track.toggl.com/api/v9"
 LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 CREATED_WITH = "dotfiles-track"
 MANIFEST = ".task-workspace.json"
 MUTATING = {"start", "stop", "pause", "resume", "switch", "add"}
+MAX_PAGES = 50
+LABELS = {"remote": "remoto", "onsite": "presencial"}
 
 
 class Fail(Exception):
@@ -316,6 +320,26 @@ class Provider:
                 return out
             page += 1
 
+    def time_entries(self, start, end):
+        """The user's own entries starting in [start, end]: GET only. Returns (entries, problem or None)."""
+        window = "start_date=%s&end_date=%s" % (urllib.parse.quote(utc(start)), urllib.parse.quote(utc(end)))
+        out, seen = [], set()
+        for page in range(1, MAX_PAGES + 1):
+            try:
+                batch = self.call("GET", "/me/time_entries?%s&page=%d" % (window, page))
+            except Fail as err:
+                if page == 1:
+                    raise
+                return out, "page %d failed (%s)" % (page, err)
+            if isinstance(batch, dict):
+                batch = batch.get("items")
+            fresh = [e for e in batch or [] if isinstance(e, dict) and e.get("id") is not None and e["id"] not in seen]
+            if not fresh:
+                return out, None  # an empty or repeated page ends the walk
+            seen.update(e["id"] for e in fresh)
+            out += fresh
+        return out, "stopped after %d pages" % MAX_PAGES
+
 
 # ---------------------------------------------------------------- helpers
 
@@ -551,6 +575,173 @@ def cmd_add(cfg, args):
     return 0
 
 
+# ---------------------------------------------------------------- reports
+
+def fmt_dur(secs):
+    return "%dh%02dm%02ds" % (secs // 3600, secs % 3600 // 60, secs % 60)
+
+
+def money(value):
+    return "R$ " + "{:,.2f}".format(value).translate({ord(","): ".", ord("."): ","})
+
+
+def report_tz(cfg):
+    try:
+        return ZoneInfo(cfg.get("timezone", "America/Sao_Paulo"))
+    except (KeyError, ValueError, OSError):
+        raise Fail("the map's timezone is not a known IANA zone")
+
+
+def report_days(prov, args):
+    """The requested period as local dates [first, end)."""
+    def day(text):
+        try:
+            return datetime.strptime(text, "%Y-%m-%d").date()
+        except ValueError:
+            raise Fail("date %r is not YYYY-MM-DD" % text)
+    one = timedelta(days=1)
+    if args.day:
+        first = day(args.day)
+        return first, first + one
+    if args.week:
+        ref = day(args.week)
+        pref = (prov.call("GET", "/me") or {}).get("beginning_of_week")
+        if not isinstance(pref, int) or not 0 <= pref <= 6:
+            raise Fail("the Track week-start preference is unavailable")
+        first = ref - timedelta(days=(ref.weekday() - (pref - 1) % 7) % 7)  # Track: 0 = Sunday, 1 = Monday
+        return first, first + 7 * one
+    if args.month:
+        try:
+            first = datetime.strptime(args.month, "%Y-%m").date()
+        except ValueError:
+            raise Fail("month %r is not YYYY-MM" % args.month)
+        return first, date(first.year + first.month // 12, first.month % 12 + 1, 1)
+    first, last = day(args.date_from), day(args.date_to)
+    if last < first:
+        raise Fail("--to is before --from")
+    return first, last + one
+
+
+def entry_labels(cfg, e):
+    pid = e.get("project_id") or e.get("pid")
+    known = next((p for p in cfg["projects"] if p.get("project_id") == pid), {})
+    cid = e.get("client_id") or known.get("client_id")
+    client = known.get("client") or e.get("client_name") or "client id %s" % cid
+    project = known.get("project") or e.get("project_name") or "project id %s" % pid
+    return cid, client, pid, project
+
+
+def wanted(flt, ident, name):
+    return flt is None or flt.lower() == str(name).lower() or flt == str(ident)
+
+
+def modality_of(cfg, e):
+    tags = {str(t).lower() for t in e.get("tags") or []}
+    found = [m for m, tag in (cfg.get("modality_tags") or {"remote": "remote", "onsite": "onsite"}).items()
+             if str(tag).lower() in tags]
+    if len(found) == 1:
+        return found[0], None
+    return None, "tags de modalidade conflitantes" if found else "sem tag de modalidade"
+
+
+def rate_for(cfg, client_id, modality, day):
+    hits = [r for r in cfg.get("rates") or [] if r.get("client_id") == client_id and r.get("modality") == modality
+            and (not r.get("from") or r["from"] <= day) and (not r.get("to") or day <= r["to"])]
+    try:
+        return Decimal(str(hits[0]["hourly"])) if len(hits) == 1 else None  # two valid rates: pending, never a guess
+    except (InvalidOperation, KeyError):
+        return None
+
+
+def cmd_report(cfg, args):
+    prov, tz = Provider(cfg), report_tz(cfg)
+    first, end = report_days(prov, args)
+    p_start = datetime.combine(first, dtime(), tz).astimezone(timezone.utc)
+    p_end = datetime.combine(end, dtime(), tz).astimezone(timezone.utc)
+    # shortcut: entries are looked up from one day before the period; one that started earlier is missed, widen if Track allows longer ones.
+    entries, problem = prov.time_entries(p_start - timedelta(days=1), p_end)
+    problems = [problem] if problem else []
+    segs, opens, skipped = [], [], 0
+    for e in entries:
+        if e.get("server_deleted_at"):
+            continue
+        try:
+            begin = parse_time(e["start"])
+            running = not e.get("stop")
+            finish = now() if running else parse_time(e["stop"])
+        except (Fail, KeyError, TypeError, AttributeError):
+            skipped += 1
+            continue
+        a, b = max(begin, p_start), min(finish, p_end)
+        cid, client, pid, project = entry_labels(cfg, e)
+        if b <= a or not wanted(args.client, cid, client) or not wanted(args.project, pid, project):
+            continue
+        mod, why = modality_of(cfg, e)
+        seg = dict(id=e["id"], cid=cid, project=project, a=a, b=b, mod=mod, why=why, secs=int((b - a).total_seconds()))
+        (opens if running else segs).append(seg)
+    if skipped:
+        problems.append("%d unreadable entries ignored" % skipped)
+    segs.sort(key=lambda s: (s["a"], s["id"]))
+
+    def local(dt, fmt):
+        return dt.astimezone(tz).strftime(fmt)
+
+    title = {"espelho": "Espelho de horas", "interno": "Relatório interno", "bladecp": "Alocação de tempo"}[args.kind]
+    print("%s\nPeríodo: %s a %s (%s)" % (title, first.strftime("%d/%m/%Y"), (end - timedelta(days=1)).strftime("%d/%m/%Y"),
+                                        cfg.get("timezone", "America/Sao_Paulo")))
+    if problems:
+        print("RELATÓRIO INCOMPLETO: %s" % "; ".join(problems))
+    if args.kind == "bladecp":  # time only, by local day and project; never money
+        per = {}
+        for s in segs:
+            cur = s["a"]
+            while cur < s["b"]:
+                day = cur.astimezone(tz).date()
+                cut = min(s["b"], datetime.combine(day + timedelta(days=1), dtime(), tz).astimezone(timezone.utc))
+                per[(day, s["project"])] = per.get((day, s["project"]), 0) + int((cut - cur).total_seconds())
+                cur = cut
+        for (day, project), secs in sorted(per.items()):
+            print("%s  %s  %s" % (day.strftime("%d/%m/%Y"), project, fmt_dur(secs)))
+        for project in sorted({p for _, p in per}):
+            print("Subtotal %s: %s" % (project, fmt_dur(sum(v for (_, p), v in per.items() if p == project))))
+        print("Total: %s" % fmt_dur(sum(per.values())))
+    else:
+        done = [s for s in segs if s["mod"]]
+        for s in done:
+            print("%s  %s  %s  %s-%s  %s" % (local(s["a"], "%d/%m/%Y"), s["project"], LABELS.get(s["mod"], s["mod"]),
+                                              local(s["a"], "%H:%M:%S"), local(s["b"], "%H:%M:%S"), fmt_dur(s["secs"])))
+        for m in cfg.get("modality_tags") or {"remote": 0, "onsite": 0}:
+            print("Subtotal %s: %s" % (LABELS.get(m, m), fmt_dur(sum(s["secs"] for s in done if s["mod"] == m))))
+        print("Total: %s" % fmt_dur(sum(s["secs"] for s in done)))
+        if args.kind == "interno":
+            groups, pending = {}, {}
+            for s in done:
+                rate = rate_for(cfg, s["cid"], s["mod"], local(s["a"], "%Y-%m-%d"))
+                bucket, key = (pending, s["mod"]) if rate is None else (groups, (s["mod"], rate))
+                bucket[key] = bucket.get(key, 0) + s["secs"]
+            print("Tarifas e honorários (BRL):")
+            confirmed = Decimal(0)
+            for (m, rate), secs in sorted(groups.items()):
+                value = (Decimal(secs) * rate / 3600).quantize(Decimal("0.01"), ROUND_HALF_UP)
+                confirmed += value
+                print("  %s: %s x %s/h = %s" % (LABELS.get(m, m), fmt_dur(secs), money(rate), money(value)))
+            for m, secs in sorted(pending.items()):
+                print("  %s: %s sem tarifa vigente = valor pendente" % (LABELS.get(m, m), fmt_dur(secs)))
+            print("Honorários confirmados: %s" % money(confirmed))
+        todo = [s for s in segs if not s["mod"]]
+        if todo:
+            print("Para classificar (fora dos subtotais por modalidade):")
+            for s in todo:
+                print("  %s  %s  %s-%s  %s  (%s)" % (local(s["a"], "%d/%m/%Y"), s["project"], local(s["a"], "%H:%M:%S"),
+                                                     local(s["b"], "%H:%M:%S"), fmt_dur(s["secs"]), s["why"]))
+    print("Entradas consideradas: %d" % len(segs))
+    if opens:
+        print("Em aberto (fora do total confirmado):")
+        for s in opens:
+            print("  %s  desde %s  %s" % (s["project"], local(s["a"], "%d/%m/%Y %H:%M:%S"), fmt_dur(s["secs"])))
+    return 2 if problems else 0
+
+
 def cmd_setup(cfg, args):
     """Read-only: validates IDs and project-to-client links; edits nothing."""
     prov = Provider(cfg)
@@ -604,7 +795,20 @@ def main(argv):
             p.add_argument("--start", required=True)
             p.add_argument("--stop", required=True)
         p.set_defaults(fn=fn)
+    rp = sub.add_parser("report")
+    rp.add_argument("kind", choices=["espelho", "interno", "bladecp"])
+    rp.add_argument("--client")
+    rp.add_argument("--project")
+    when = rp.add_mutually_exclusive_group(required=True)
+    when.add_argument("--day", metavar="YYYY-MM-DD")
+    when.add_argument("--week", metavar="YYYY-MM-DD", help="the week containing this date, per the Track preference")
+    when.add_argument("--month", metavar="YYYY-MM")
+    when.add_argument("--from", dest="date_from", metavar="YYYY-MM-DD")
+    rp.add_argument("--to", dest="date_to", metavar="YYYY-MM-DD")
+    rp.set_defaults(fn=cmd_report)
     args = ap.parse_args(argv)
+    if args.cmd == "report" and bool(args.date_from) != bool(args.date_to):
+        ap.error("--from and --to go together")
     try:
         cfg = load_config()
         if args.cmd in MUTATING:
