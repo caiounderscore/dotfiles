@@ -215,6 +215,9 @@ class Provider:
         self.base = base_url()
         self.cfg = cfg
         self._auth = None
+        # Loopback (tests) never goes through an environment proxy.
+        no_proxy = urllib.parse.urlparse(self.base).hostname in LOOPBACK
+        self.opener = urllib.request.build_opener(*([urllib.request.ProxyHandler({})] if no_proxy else []))
 
     def call(self, method, path, body=None):
         if self._auth is None:
@@ -225,7 +228,7 @@ class Provider:
         req.add_header("Authorization", self._auth)
         req.add_header("Content-Type", "application/json")
         try:
-            with urllib.request.urlopen(req, timeout=15) as resp:
+            with self.opener.open(req, timeout=15) as resp:
                 text = resp.read().decode()
         except urllib.error.HTTPError as err:
             if err.code in (401, 403):
