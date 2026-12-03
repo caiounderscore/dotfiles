@@ -4,6 +4,10 @@
   "description": "Consultoria de infraestrutura",
   "timezone": "America/Sao_Paulo",
   "idle_seconds": 600,
+  "sync_attempts": 3,
+  "sync_spacing_seconds": 5,
+  "sync_cooldown_seconds": 300,
+  "sync_budget_seconds": 120,
   "modality_tags": {"remote": "remote", "onsite": "onsite"},
   "rates": [
     {"client_id": 2000003, "modality": "remote", "hourly": "100.00", "from": "2026-01-01", "to": null},

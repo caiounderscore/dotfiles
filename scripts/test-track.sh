@@ -89,6 +89,7 @@ assert_line() {
 cat >"$STUBS/security" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"$FAKE_SECURITY_LOG"
+[[ ! -f "$FAKE_LOCK_FILE" ]] || exit 36  # a locked Keychain
 [[ "$1" == find-generic-password && -f "$FAKE_TOKEN_FILE" ]] || exit 44
 cat "$FAKE_TOKEN_FILE"
 EOF
@@ -121,7 +122,7 @@ st = {}
 
 def reset():
     st.update(delay=0.0, clock=None, drop=False, failpost=False, force=None, garbage=False, projloop=0,
-              week=1, pagesize=0, failpage=0, shape="", shapepage=0)
+              week=1, pagesize=0, failpage=0, shape="", shapepage=0, latency=0.0, fail=None, inject=None)
 reset()
 
 def now():
@@ -141,7 +142,7 @@ class H(BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length") or 0)
         return json.loads(self.rfile.read(n)) if n else None
     def control(self, path, q, body):
-        if path == "/__reset": entries.clear(); reset()
+        if path == "/__reset": entries.clear(); nxt[0] = 1; reset()
         elif path == "/__delay": st["delay"] = float(q["s"][0])
         elif path == "/__clock": st["clock"] = q.get("t", [None])[0]
         elif path == "/__drop": st["drop"] = True
@@ -150,9 +151,15 @@ class H(BaseHTTPRequestHandler):
         elif path == "/__projloop": st["projloop"] = 1 if q["on"][0] == "1" else 0
         elif path == "/__force":
             st["force"] = None if q["code"][0] == "0" else (int(q["code"][0]), q.get("loc", [None])[0])
+        elif path == "/__latency": st["latency"] = float(q["s"][0])
+        elif path == "/__fail":  # every request fails: code 0 drops the connection; n limits how many; reset is the 402 header
+            st["fail"] = None if q["code"][0] == "off" else dict(code=int(q["code"][0]), n=int(q.get("n", ["-1"])[0]),
+                                                                 reset=q.get("reset", ["60"])[0])
+        elif path == "/__inject": st["inject"] = body  # a manual running timer appears right after the next entries listing
         elif path == "/__manual":
-            e = dict(workspace_id=WID, project_id=body["project_id"], start=body.get("start") or now(),
-                     stop=None, duration=-1, created_with="mobile", tags=[])
+            start = body.get("start") or now()
+            e = dict(workspace_id=WID, project_id=body["project_id"], start=start, stop=body.get("stop"),
+                     duration=secs(body["stop"], start) if body.get("stop") else -1, created_with="mobile", tags=[])
             if not body.get("noid"): e["id"] = nxt[0]; nxt[0] += 1
             entries.append(e)
         elif path == "/__week": st["week"] = int(q["d"][0])
@@ -172,7 +179,13 @@ class H(BaseHTTPRequestHandler):
         u = urlparse(self.path); q = parse_qs(u.query); body = self.body()
         if u.path.startswith("/__"): return self.control(u.path, q, body)
         with open(LOG, "a") as fh:
-            fh.write(json.dumps(dict(method=method, path=self.path, body=body)) + "\n")
+            fh.write(json.dumps(dict(method=method, path=self.path, body=body, ts=time.time())) + "\n")
+        time.sleep(st["latency"])
+        f = st["fail"]
+        if f and f["n"] != 0:
+            f["n"] -= 1
+            if f["code"] == 0: self.close_connection = True; return  # the connection drops with no answer
+            return self.reply(f["code"], "x", {"X-Toggl-Quota-Resets-In": f["reset"]})
         want = "Basic " + base64.b64encode((TOKEN + ":api_token").encode()).decode()
         if self.headers.get("Authorization") != want: return self.reply(403, "bad credential")
         p = u.path.removeprefix("/api/v9")
@@ -205,13 +218,24 @@ class H(BaseHTTPRequestHandler):
             if st["shape"] and st["shapepage"] in (0, int(q.get("page", ["1"])[0])):  # odd 200 bodies
                 rows = {"items": rows, "itemsnull": {"items": None}, "error": {"error": "boom"}}.get(st["shape"], "oops") \
                     if st["shape"] != "items" else {"items": rows}
-            return self.reply(200, rows)
+            self.reply(200, rows)
+            if st["inject"]:  # between this read and the caller's next write
+                i = st["inject"]; st["inject"] = None
+                entries.append(dict(workspace_id=WID, project_id=i["project_id"], start=i["start"], stop=None, duration=-1,
+                                    created_with="mobile", tags=[], id=nxt[0])); nxt[0] += 1
+            return
         if p == f"/workspaces/{WID}/time_entries" and method == "POST":
             if st["failpost"]: st["failpost"] = False; return self.reply(500, "no")
             e = dict(body, id=nxt[0]); nxt[0] += 1
             e["stop"] = body.get("stop"); entries.append(e)
             if st["drop"]: st["drop"] = False; return  # recorded, but the response is lost
             return self.reply(200, e)
+        if p.startswith(f"/workspaces/{WID}/time_entries/") and method in ("PUT", "DELETE"):
+            eid = int(p.split("/")[-1])
+            for e in list(entries):
+                if e["id"] == eid:
+                    if method == "DELETE": entries.remove(e); return self.reply(200, None)
+                    e.update({k: v for k, v in body.items() if k in ("start", "stop", "duration")}); return self.reply(200, e)
         if p.endswith("/stop") and method == "PATCH":
             eid = int(p.split("/")[-2])
             for e in entries:
@@ -221,6 +245,8 @@ class H(BaseHTTPRequestHandler):
     def do_GET(self): self.handle_any("GET")
     def do_POST(self): self.handle_any("POST")
     def do_PATCH(self): self.handle_any("PATCH")
+    def do_PUT(self): self.handle_any("PUT")
+    def do_DELETE(self): self.handle_any("DELETE")
 
 srv = HTTPServer(("127.0.0.1", 0), H)
 open(PORTFILE, "w").write(str(srv.server_port))
@@ -257,6 +283,7 @@ run_in() {
     TRACK_TEST="${TRACK_TEST_T-$TRACK_TEST}" TRACK_TTY="${TRACK_TTY_T:-}" \
     TRACK_NOW="${TRACK_NOW_T:-}" TRACK_TAB="${TRACK_TAB_T:-}" TRACK_FOREGROUND="${TRACK_FOREGROUND_T:-}" \
     TRACK_FOCUSBREAKS_DIR="${FOCUS_DIR:-$TEST_ROOT_REAL/no-focusbreaks}" \
+    TRACK_SPAWN_SYNC="${SPAWN_T:-0}" FAKE_LOCK_FILE="$TEST_ROOT_REAL/keychain.locked" \
     FAKE_SECURITY_LOG="$SECURITY_LOG" FAKE_TOKEN_FILE="$TOKEN_FILE" track "$@") >"$OUT" 2>"$ERR" || RC=$?
 }
 
@@ -700,6 +727,7 @@ test_provider_responses_are_classified() {
   run_in "$P/padoque" status
   assert_in "$OUT" "quota exhausted" "402"
   assert_in "$OUT" "60" "402 reports the reset"
+  rm -f "$STATE_FILE"  # the 402 is remembered: its wait would answer the next call locally
   sim "__force?code=429"
   run_in "$P/padoque" status
   assert_in "$OUT" "rate limit" "429"
@@ -1505,6 +1533,16 @@ test_setup_hooks_previews_then_merges_idempotently() {
 # Confirmed time never overlaps other confirmed time or an uncertain window, never has end <= start, and never
 # sums to more than the wall-clock span. A zero-length open interval (one action) and a zero-length window are points.
 check_invariants() {
+  # The simulated provider never holds two overlapping entries created by track (a running one reaches into the future).
+  curl -fsS "$SIM_URL/__entries" | python3 -I -c '
+import json, sys
+from datetime import datetime, timezone
+def t(x): return datetime.fromisoformat(x.replace("Z", "+00:00")) if x else datetime.max.replace(tzinfo=timezone.utc)
+own = [(t(e["start"]), t(e.get("stop")), e["id"]) for e in json.load(sys.stdin) if e.get("created_with") == "dotfiles-track"]
+for i, a in enumerate(own):
+    for b in own[i + 1:]:
+        assert not (a[0] < b[1] and b[0] < a[1]), ("two overlapping entries made by track", a, b)
+' || fail "the provider holds two overlapping entries made by track"
   [[ -f "$STATE_FILE" ]] || return 0
   python3 -I - "$STATE_FILE" <<'PY' || fail "activity invariants broken"
 import json, sys
@@ -1831,6 +1869,352 @@ PY
   assert_in "$TRACK_SOURCE" "re-serialized" "the docstring says the file is re-serialized"
 }
 
+# ---------------------------------------------------------------- conciliation (ticket 04)
+
+# sync_config WRITING: the map, with the retry limit fixed at three attempts spaced 0.4 s apart.
+sync_config() {
+  write_config "$1"
+  jq '.sync_attempts = 3 | .sync_spacing_seconds = 0.4 | .sync_cooldown_seconds = 300' "$CONFIG_FILE" >"$CONFIG_FILE.new" \
+    && mv "$CONFIG_FILE.new" "$CONFIG_FILE"
+}
+# closed_state PID START END...: a state whose local activity holds closed intervals (UTC), as signals would leave it.
+closed_state() {
+  local items="" pid
+  while [[ $# -ge 3 ]]; do
+    pid="$1"
+    items+="{\"project_id\":$pid,\"start\":\"$2\",\"end\":\"$3\",\"reason\":\"pause\"},"
+    shift 3
+  done
+  write_state "{\"activity\":{\"closed\":[${items%,}]}}"
+}
+sync_at() {
+  TRACK_NOW_T="$(tstamp "$1")" run_in "$P/padoque" sync "${@:2}"
+  [[ $RC -ne 0 ]] || check_invariants
+}
+manual_entries() { sim_entries | jq -c '[.[] | select(.created_with == "mobile")]'; }
+track_entries() { sim_entries | jq -c '[.[] | select(.created_with == "dotfiles-track") | [.project_id, .start, .stop, .duration]]'; }
+wait_sync_idle() {
+  for _ in $(seq 100); do
+    python3 -I -c 'import fcntl, os, sys
+fd = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR, 0o600)
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except OSError:
+    sys.exit(1)' "$(dirname -- "$STATE_FILE")/sync.lock" && return 0
+    sleep 0.2
+  done
+  fail "a background sync never finished"
+}
+
+test_a09_publishes_a_closed_interval_exactly_once_across_sessions_and_restarts() {
+  local t1=/dev/ttys051 t2=/dev/ttys052
+  reset_sim
+  sync_config false
+  sig 09:00:00 zsh command "$t1"; sig 09:05:00 zsh command "$t2"; sig 09:12:00 zsh command "$t1"
+  TRACK_NOW_T="$(tstamp 09:20:00)" run_in "$P/padoque" pause
+  sync_at 09:31:00
+  assert_eq 0 "$RC" "observation sync exit"
+  assert_in "$OUT" "observation: would send POST /workspaces/1000/time_entries" "observation prints the decision"
+  assert_eq 0 "$(mutations)" "observation: the provider receives zero mutations"
+
+  sync_config true
+  sync_at 09:31:00
+  assert_eq 0 "$RC" "sync exit"
+  assert_eq '[[22,"2026-12-03T12:00:00Z","2026-12-03T12:20:00Z",1200]]' "$(track_entries)" "one entry with the exact bounds"
+  jq -s -e '[.[] | select(.method == "POST")][0].body
+    | .created_with == "dotfiles-track" and .description == "Consultoria de infraestrutura" and .tags == []' \
+    "$REQUEST_LOG" >/dev/null || fail "the entry carries the generic description"
+  sig 09:12:00 zsh command "$t1"  # the repeated event
+  sync_at 09:32:00
+  sync_at 09:33:00
+  assert_eq 1 "$(count_req POST)" "restart and repeat: still one POST"
+  assert_eq 1 "$(sim_entries | jq length)" "one entry for the interval"
+  status_at 09:34:00
+  assert_in "$OUT" "sync: last success" "status names the last success"
+  assert_not_in "$OUT" "sync: pending" "nothing is pending after publication"
+
+  # Two sessions syncing at once publish one entry.
+  reset_sim
+  closed_state 22 2026-12-03T14:00:00Z 2026-12-03T14:30:00Z
+  sim "__latency?s=0.3"
+  (OUT="$TEST_ROOT_REAL/o1" ERR="$TEST_ROOT_REAL/e1"; sync_at 11:31:00) &
+  local first=$!
+  (OUT="$TEST_ROOT_REAL/o2" ERR="$TEST_ROOT_REAL/e2"; sync_at 11:31:00) &
+  local second=$!
+  wait "$first" "$second"
+  sim "__latency?s=0"
+  assert_eq 1 "$(count_req POST)" "two sessions, one POST"
+}
+
+test_a09_manual_start_between_read_and_write_is_kept_and_blocks_until_resume() {
+  reset_sim
+  sync_config true
+  closed_state 22 2026-12-03T12:00:00Z 2026-12-03T12:30:00Z
+  sim __inject '{"project_id":22,"start":"2026-12-03T12:20:00Z"}'  # a manual timer on the same project, started on the phone
+  sync_at 09:31:00
+  assert_eq 0 "$RC" "sync exit"
+  assert_eq '[[22,"2026-12-03T12:00:00Z","2026-12-03T12:20:00Z",1200]]' "$(track_entries)" "the entry was cut where the manual timer starts"
+  local manual
+  manual=$(manual_entries)
+  assert_eq '[{"workspace_id":1000,"project_id":22,"start":"2026-12-03T12:20:00Z","stop":null,"duration":-1,"created_with":"mobile","tags":[],"id":1}]' \
+    "$manual" "the manual timer is intact, byte for byte"
+  assert_eq '[["2026-12-03T12:20:00Z","2026-12-03T12:30:00Z","manual"]]' "$(state_q '[.activity.uncertain[] | [.start, .end, .reason]]')" \
+    "the contested part is in review with its real bounds"
+  assert_eq '[[22,"2026-12-03T12:00:00Z","2026-12-03T12:20:00Z"]]' "$(state_q '[.activity.closed[] | [.project_id, .start, .end]]')" \
+    "the confirmed total excludes it"
+  assert_eq '"manual"' "$(state_q .external.kind)" "a manual start sets the block"
+
+  # Restart and repeat the event: nothing is published, automation stays suspended.
+  local requests
+  requests=$(request_count)
+  sig 09:40:00 zsh command /dev/ttys053
+  no_interval || fail "a signal opened an interval during the manual block"
+  sync_at 09:41:00
+  assert_in "$OUT" "manual intervention detected" "sync says why it does nothing"
+  assert_eq "$requests" "$(request_count)" "a blocked sync makes zero provider calls"
+  status_at 09:42:00
+  assert_in "$OUT" "external: manual" "the block survives the restart"
+  assert_eq "$manual" "$(manual_entries)" "the manual timer is still intact"
+
+  run_in "$P/padoque" resume
+  assert_eq 1 "$RC" "resume refuses while the manual timer still runs"
+  assert_eq '"manual"' "$(state_q .external.kind)" "the block stays"
+  sim __edit '{"id":1,"stop":"2026-12-03T12:50:00Z","duration":1800}'
+  run_in "$P/padoque" resume
+  assert_eq 0 "$RC" "resume after the manual timer ended"
+  assert_eq null "$(state_q '.external // null')" "track resume lifts the block"
+  sig 10:00:00 zsh command /dev/ttys053
+  no_interval && fail "automation resumed after track resume"
+  assert_eq 0 "$(count_req DELETE)" "nothing was deleted"
+  assert_eq 1 "$(count_req PUT)" "one shortening of our own entry"
+  assert_eq 1 "$(count_req POST)" "one POST"
+}
+
+test_a09_late_manual_edit_and_lookalike_entries_are_contested_not_adopted() {
+  reset_sim
+  sync_config true
+  closed_state 22 2026-12-03T12:00:00Z 2026-12-03T12:30:00Z
+  sim __manual '{"project_id":23,"start":"2026-12-03T13:00:00Z","stop":"2026-12-03T13:30:00Z"}'  # id 1, later in the day, other project
+  sync_at 09:31:00
+  assert_eq '[[22,"2026-12-03T12:00:00Z","2026-12-03T12:30:00Z",1800]]' "$(track_entries)" "published while nothing overlapped"
+  assert_eq null "$(state_q '.external // null')" "a manual entry that overlaps nothing blocks nothing"
+  local manual
+  sim __edit '{"id":1,"start":"2026-12-03T12:20:00Z","duration":4200}'  # a late manual edit that now overlaps the published entry
+  manual=$(manual_entries)
+  sync_at 09:40:00
+  assert_eq 0 "$RC" "sync exit"
+  assert_eq '[[22,"2026-12-03T12:00:00Z","2026-12-03T12:20:00Z",1200]]' "$(track_entries)" "our own entry gives way"
+  assert_eq "$manual" "$(manual_entries)" "the edited manual entry is intact, byte for byte"
+  assert_eq '[["2026-12-03T12:20:00Z","2026-12-03T12:30:00Z","manual"]]' "$(state_q '[.activity.uncertain[] | [.start, .end, .reason]]')" \
+    "the contested part is in review"
+  assert_eq '"manual"' "$(state_q .external.kind)" "a late edit sets the block"
+  sync_at 09:41:00
+  sync_at 09:42:00
+  assert_eq 1 "$(count_req PUT)" "a repeat never shortens twice"
+  assert_eq 1 "$(state_q '.activity.uncertain | length')" "nor duplicates the review"
+
+  # A manual entry that equals the interval exactly is a look-alike: contested whole, never adopted, nothing sent.
+  reset_sim
+  closed_state 22 2026-12-03T12:00:00Z 2026-12-03T12:30:00Z
+  sim __manual '{"project_id":22,"start":"2026-12-03T12:00:00Z","stop":"2026-12-03T12:30:00Z"}'
+  sync_at 09:31:00
+  assert_eq 0 "$(mutations)" "no mutation beside an identical manual entry"
+  assert_eq '[["2026-12-03T12:00:00Z","2026-12-03T12:30:00Z","manual"]]' "$(state_q '[.activity.uncertain[] | [.start, .end, .reason]]')" "the whole interval is in review"
+  assert_eq '[]' "$(state_q '.activity.closed')" "and out of the confirmed total"
+  assert_eq '"manual"' "$(state_q .external.kind)" "the block is set"
+}
+
+test_a09_a_lost_response_never_duplicates_and_a_failed_post_is_resent() {
+  reset_sim
+  sync_config true
+  closed_state 22 2026-12-03T12:00:00Z 2026-12-03T12:30:00Z
+  sim __drop  # the server records the entry, the answer is lost
+  sync_at 09:31:00
+  assert_eq 0 "$RC" "the retry inside the cycle settles it"
+  assert_in "$OUT" "not sent again" "the unanswered request is recognised"
+  assert_eq 1 "$(count_req POST)" "one POST"
+  assert_eq 1 "$(sim_entries | jq length)" "one entry"
+  assert_eq '{}' "$(state_q '.ops // {}')" "the operation record is cleared on a confirmed outcome"
+
+  # The same with a crash window: the cycle gives up after one attempt, a later process settles it.
+  reset_sim
+  sync_config true
+  jq '.sync_attempts = 1' "$CONFIG_FILE" >"$CONFIG_FILE.new" && mv "$CONFIG_FILE.new" "$CONFIG_FILE"
+  closed_state 22 2026-12-03T12:00:00Z 2026-12-03T12:30:00Z
+  sim __drop
+  sync_at 09:31:00
+  assert_eq 1 "$RC" "one attempt, no answer"
+  assert_eq 1 "$(state_q '.ops | length')" "the operation record waits for a confirmed outcome"
+  assert_eq 1 "$(sim_entries | jq length)" "the entry exists at the provider"
+  status_at 09:32:00
+  assert_in "$OUT" "sync: pending 1" "status keeps the pending count"
+  sync_at 09:33:00
+  assert_eq 0 "$RC" "the next process settles it"
+  assert_eq 1 "$(count_req POST)" "no second POST"
+  assert_eq 1 "$(sim_entries | jq length)" "still one entry"
+  assert_eq '{}' "$(state_q '.ops // {}')" "cleared"
+
+  # A POST the server refused (so provably absent) is sent again, once.
+  reset_sim
+  sync_config true
+  closed_state 22 2026-12-03T12:00:00Z 2026-12-03T12:30:00Z
+  sim __failpost
+  sync_at 09:31:00
+  assert_eq 0 "$RC" "the second attempt succeeds"
+  assert_eq 2 "$(count_req POST)" "the refused POST and its resend"
+  assert_eq 1 "$(sim_entries | jq length)" "one entry"
+}
+
+# reads_first N: after the first N logged requests, the next one is a GET and every request before the first POST is a GET.
+reads_first() {
+  jq -s -e --argjson n "$1" '.[$n:] | (map(.method) | index("POST")) as $p | $p != null and $p > 0 and (.[0:$p] | all(.method == "GET"))' \
+    "$REQUEST_LOG" >/dev/null || fail "a mutation was sent before a reading of the provider"
+}
+# spaced N MIN: the last N requests were at least MIN seconds apart.
+spaced() {
+  jq -s -e --argjson n "$1" --argjson min "$2" '.[-$n:] | [., .[1:]] | transpose | map(select(.[1] != null) | .[1].ts - .[0].ts) | all(. >= $min)' \
+    "$REQUEST_LOG" >/dev/null || fail "the attempts were not spaced by $2 s"
+}
+now_ms() { python3 -I -c 'import time; print(int(time.time() * 1000))'; }
+
+test_a10_keychain_and_credential_failures_suspend_sending_and_keep_the_pending() {
+  reset_sim
+  sync_config true
+  closed_state 22 2026-12-03T12:00:00Z 2026-12-03T12:30:00Z
+  : >"$TEST_ROOT_REAL/keychain.locked"
+  sync_at 09:31:00
+  assert_eq 1 "$RC" "a locked Keychain fails the cycle"
+  assert_eq 0 "$(request_count)" "no request without a credential"
+  status_at 09:32:00
+  assert_in "$OUT" "keychain locked or credential missing" "status names the cause"
+  assert_in "$OUT" "sync: pending 1" "and keeps the pending count"
+  rm -f "$TEST_ROOT_REAL/keychain.locked"
+  sync_at 09:40:00
+  assert_eq 0 "$RC" "access returned"
+  reads_first 0
+  assert_eq 1 "$(count_req POST)" "published after recovery"
+
+  reset_sim
+  closed_state 22 2026-12-03T12:00:00Z 2026-12-03T12:30:00Z
+  sim "__fail?code=401"
+  sync_at 09:31:00
+  assert_eq 1 "$RC" "a rejected credential fails the cycle"
+  assert_eq 1 "$(request_count)" "one request, no retry of a rejected credential"
+  assert_in "$OUT" "credential rejected" "a discreet message"
+  assert_not_in "$OUT" "$TOKEN" "no secret in the message"
+  status_at 09:32:00
+  assert_in "$OUT" "credential rejected; sending suspended" "status names the cause"
+  assert_in "$OUT" "sync: pending 1" "the pending count stays"
+  local before
+  before=$(request_count)
+  sync_at 09:33:00 --auto
+  assert_eq "$before" "$(request_count)" "automatic publishing sends nothing while the credential is rejected"
+  sim "__fail?code=off"
+  sync_at 09:34:00
+  assert_eq 0 "$RC" "a manual sync tries again"
+  reads_first "$before"
+  assert_eq 1 "$(count_req POST)" "published once"
+  status_at 09:35:00
+  assert_not_in "$OUT" "credential rejected" "the cause is cleared on success"
+}
+
+test_a10_quota_waits_the_full_reset_and_transient_failures_stop_after_three_spaced_attempts() {
+  reset_sim
+  sync_config true
+  closed_state 22 2026-12-03T12:00:00Z 2026-12-03T12:30:00Z
+  sim "__fail?code=402&n=1&reset=60"
+  sync_at 09:31:00
+  assert_eq 1 "$RC" "402 fails the cycle"
+  assert_eq 1 "$(request_count)" "one request"
+  status_at 09:31:30
+  assert_in "$OUT" "provider quota exhausted; no calls until 09:32:00" "status names the cause and the instant"
+  assert_in "$OUT" "sync: pending 1" "the pending count stays"
+  sync_at 09:31:30
+  sync_at 09:31:59 --auto
+  status_at 09:31:59
+  assert_eq 1 "$(request_count)" "zero calls in the 60 s after the 402, status and sync included"
+  local before
+  before=$(request_count)
+  sync_at 09:32:00
+  assert_eq 0 "$RC" "at the reset the provider is read again"
+  reads_first "$before"
+  assert_eq 1 "$(count_req POST)" "then published"
+
+  local code
+  for code in 429 503 0; do
+    reset_sim
+    closed_state 22 2026-12-03T12:00:00Z 2026-12-03T12:30:00Z
+    sim "__fail?code=$code"
+    sync_at 09:31:00
+    assert_eq 1 "$RC" "$code: the cycle fails"
+    assert_eq 3 "$(request_count)" "$code: at most three attempts"
+    spaced 3 0.35
+    assert_eq 0 "$(mutations)" "$code: nothing was written"
+    status_at 09:31:10
+    assert_in "$OUT" "sync: pending 1" "$code: the pending count stays"
+    assert_in "$OUT" "retrying until 09:36:00" "$code: status names the cause and the cooldown"
+    before=$(request_count)
+    sync_at 09:32:00 --auto
+    assert_eq "$before" "$(request_count)" "$code: a background sync respects the cooldown"
+    sim "__fail?code=off"
+    sync_at 09:32:30
+    assert_eq 0 "$RC" "$code: a manual sync after recovery"
+    reads_first "$before"
+    assert_eq 1 "$(sim_entries | jq length)" "$code: published once"
+  done
+}
+
+test_a10_a_signal_returns_without_waiting_for_the_network() {
+  reset_sim
+  sync_config true
+  closed_state 22 2026-12-03T12:00:00Z 2026-12-03T12:30:00Z
+  sim "__latency?s=3"
+  local started elapsed
+  started=$(now_ms)
+  SPAWN_T=1 sig 09:40:00 zsh command /dev/ttys061
+  elapsed=$(($(now_ms) - started))
+  assert_eq 0 "$RC" "signal exit"
+  [[ $elapsed -lt 2000 ]] || fail "the signal waited ${elapsed} ms for the network"
+  for _ in $(seq 200); do [[ "$(sim_entries | jq length)" -ge 1 ]] && break; sleep 0.2; done
+  sim "__latency?s=0"
+  wait_sync_idle
+  assert_eq 1 "$(count_req POST)" "the detached sync published once"
+  assert_eq '[[22,"2026-12-03T12:00:00Z","2026-12-03T12:30:00Z",1800]]' "$(track_entries)" "with the exact bounds"
+
+  # Automatic publishing off, and observation: the signal starts nothing.
+  reset_sim
+  closed_state 22 2026-12-03T12:00:00Z 2026-12-03T12:30:00Z
+  run_in "$P/padoque" auto disable
+  assert_eq 0 "$RC" "auto disable"
+  SPAWN_T=1 sig 09:40:00 zsh command /dev/ttys061
+  sleep 1
+  wait_sync_idle
+  assert_eq 0 "$(request_count)" "auto disable: no background publication"
+  status_at 09:41:00
+  assert_in "$OUT" "automatic publishing: off" "status says so"
+  run_in "$P/padoque" sync
+  assert_eq 1 "$(count_req POST)" "track sync still publishes by hand"
+  reset_sim
+  sync_config false
+  closed_state 22 2026-12-03T12:00:00Z 2026-12-03T12:30:00Z
+  SPAWN_T=1 sig 09:40:00 zsh command /dev/ttys061
+  sleep 1
+  wait_sync_idle
+  assert_eq 0 "$(request_count)" "observation: a signal never reaches the provider"
+}
+
+test_the_overlap_invariant_can_fail() {
+  reset_sim
+  rm -f "$STATE_FILE"
+  sim __seed '[{"project_id":22,"start":"2026-12-03T12:00:00Z","stop":"2026-12-03T12:30:00Z","created_with":"dotfiles-track"},
+               {"project_id":23,"start":"2026-12-03T12:20:00Z","stop":"2026-12-03T12:50:00Z","created_with":"dotfiles-track"}]'
+  if (check_invariants) >/dev/null 2>&1; then fail "two overlapping entries made by track passed the invariant"; fi
+  sim __reset
+  sim __seed '[{"project_id":22,"start":"2026-12-03T12:00:00Z","stop":"2026-12-03T12:30:00Z","created_with":"dotfiles-track"},
+               {"project_id":23,"start":"2026-12-03T12:10:00Z","stop":"2026-12-03T12:50:00Z","created_with":"mobile"}]'
+  check_invariants  # overlap with a manual entry is the contested case, not an invariant breach
+}
+
 run_test() {
   CURRENT_TEST="$1"
   TEST_NUMBER=$((TEST_NUMBER + 1))
@@ -1905,5 +2289,13 @@ run_test "review 10 a busy lock spools the signal and the next process merges it
 run_test "review 10 the project is resolved before the lock is taken" test_review10_the_project_is_resolved_before_the_lock_is_taken
 run_test "review 11 zsh hooks call only the installed binary" test_review11_zsh_hooks_call_only_the_installed_binary
 run_test "review 12 the installer validates both files first, keeps private backups and detects a changed file" test_review12_hook_installer_is_careful_with_files
+run_test "A09 a closed interval is published once across two sessions and restarts; observation only previews" test_a09_publishes_a_closed_interval_exactly_once_across_sessions_and_restarts
+run_test "A09 a manual start between read and write is kept, the contested part is reviewed, the block lasts until resume" test_a09_manual_start_between_read_and_write_is_kept_and_blocks_until_resume
+run_test "A09 a late manual edit shortens our own entry only; a look-alike manual entry is never adopted" test_a09_late_manual_edit_and_lookalike_entries_are_contested_not_adopted
+run_test "A09 a lost POST response, a crash window and a refused POST each leave exactly one entry" test_a09_a_lost_response_never_duplicates_and_a_failed_post_is_resent
+run_test "A10 a locked Keychain and a rejected credential suspend sending, keep the pending and read before writing on recovery" test_a10_keychain_and_credential_failures_suspend_sending_and_keep_the_pending
+run_test "A10 a 402 waits the full reset; 429, 5xx and a dropped connection stop after three spaced attempts" test_a10_quota_waits_the_full_reset_and_transient_failures_stop_after_three_spaced_attempts
+run_test "A10 a signal returns without waiting for the network; auto disable and observation start nothing" test_a10_a_signal_returns_without_waiting_for_the_network
+run_test "invariant: the provider never holds two overlapping entries made by track" test_the_overlap_invariant_can_fail
 
 printf '1..%s\n' "$TEST_NUMBER"
