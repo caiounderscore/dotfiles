@@ -18,6 +18,7 @@ import hashlib
 import http.client
 import json
 import os
+import re
 import shutil
 import stat
 import struct
@@ -1413,6 +1414,9 @@ def sync_cycle(cfg, args):
                 act["closed"].remove(c)
             elif "sent" not in c and c["project_id"] not in mapped:  # no project to publish to: review once, no requests
                 to_review(state, c, c["start"], c["end"], "project not in the map")
+        for k, v in list((state.get("reviewed") or {}).items()):  # a repeat after the re-check window finds nothing to change
+            if at(v["at"]) < t - window_h:
+                del state["reviewed"][k]
         save_state(state)
     hold = access_hold(cfg, state, args.auto)
     if hold:
@@ -1484,7 +1488,7 @@ def wid_of(w):
 def review_bound(cfg, text, win):
     """An ISO time with offset, or HH:MM[:SS] on the local date the window starts."""
     if "T" in text:
-        return parse_time(text)
+        return parse_time(text).replace(microsecond=0)  # stored bounds are whole seconds, so check those
     try:
         clock = datetime.strptime(text, "%H:%M:%S" if text.count(":") == 2 else "%H:%M").time()
     except ValueError:
@@ -1499,7 +1503,7 @@ def review_parts(cfg, args, win):
     if args.confirm:
         end = we
         if args.first_minutes is not None:
-            if args.first_minutes <= 0 or ws + timedelta(minutes=args.first_minutes) > we:
+            if not 0 < args.first_minutes * 60 <= (we - ws).total_seconds():  # before timedelta can overflow
                 raise Fail("--first-minutes must be between 1 and the window's length")
             end = ws + timedelta(minutes=args.first_minutes)
         parts = [(project_by_name(cfg, args.confirm), ws, end)]
@@ -1507,11 +1511,21 @@ def review_parts(cfg, args, win):
         parts = [(project_by_name(cfg, p), review_bound(cfg, a, win), review_bound(cfg, b, win)) for p, a, b in args.part]
     for _, a, b in parts:
         if not ws <= a < b <= we:
-            raise Fail("every part needs bounds that start before they end and lie inside the window")
+            raise Fail("every part needs bounds that start before they end and lie inside the window "
+                       "(a window that crosses midnight needs ISO 8601 bounds with an offset)")
     parts.sort(key=lambda p: p[1])
     if any(x[2] > y[1] for x, y in zip(parts, parts[1:])):
         raise Fail("the parts overlap each other")
     return parts
+
+
+def review_effect(cfg, args, window):
+    """The decision as stored (project ids and UTC second bounds), or None when the arguments do not make a valid one."""
+    try:
+        parts = [] if args.discard else review_parts(cfg, args, window)
+    except Fail:
+        return None
+    return [[e["project_id"], utc(a), utc(b)] for e, a, b in parts]
 
 
 def review_list(cfg, state):
@@ -1529,15 +1543,18 @@ def review_list(cfg, state):
 
 def cmd_review(cfg, args):
     if args.id is None:
-        review_list(cfg, load_state())
+        with state_lock():  # the list sees what a decision sees: spooled signals applied, deadlines settled
+            state = load_state()
+            run_events(cfg, state, final=(now(), None))
+        review_list(cfg, state)
         return 0
     chosen = [bool(args.discard), bool(args.confirm), bool(args.part), bool(args.share)]
     if sum(chosen) != 1 or (args.first_minutes is not None and not args.confirm):
         raise Fail("give exactly one of --confirm PROJECT [--first-minutes N], --part PROJECT START END (repeatable) or --discard")
     if args.share:
         raise Fail("a proportion does not say which minutes belong to which project; the item stays open (give bounds with --part)")
-    asked = json.dumps([bool(args.discard), args.confirm and project_by_name(cfg, args.confirm)["project_id"], args.first_minutes,
-                        [[project_by_name(cfg, p)["project_id"], a, b] for p, a, b in args.part or []]])
+    if not re.fullmatch(r"[0-9a-f]{16}", args.id):
+        raise Fail("a review id is 16 hex digits (see track review)")
     with state_lock():
         state = load_state()
         run_events(cfg, state, final=(now(), None))
@@ -1545,7 +1562,7 @@ def cmd_review(cfg, args):
         win = next((w for w in act.get("uncertain", []) if wid_of(w) == args.id), None)
         done = (state.get("reviewed") or {}).get(args.id)
         if win is None:
-            if done and done["decision"] == asked:
+            if done and review_effect(cfg, args, done["window"]) == done["decision"]:
                 print("review: %s was already decided this way; nothing changed" % args.id)
                 return 0
             raise Fail("no pending item %s%s" % (args.id, " (it was decided differently)" if done else ""))
@@ -1555,7 +1572,9 @@ def cmd_review(cfg, args):
             item["iid"] = iid_of(item)
             act.setdefault("closed", []).append(item)
         act["uncertain"].remove(win)
-        state.setdefault("reviewed", {})[args.id] = {"decision": asked, "at": utc(now())}
+        state.setdefault("reviewed", {})[args.id] = {
+            "decision": [[e["project_id"], utc(a), utc(b)] for e, a, b in parts],
+            "window": {"start": win["start"], "end": win["end"]}, "at": utc(now())}
         save_state(state)
     print("review: %s %s" % (args.id, "discarded" if args.discard else "confirmed %s" % "; ".join(
         "%s %s-%s" % (label(cfg, e["project_id"]), local_time(cfg, utc(a)), local_time(cfg, utc(b))) for e, a, b in parts)))

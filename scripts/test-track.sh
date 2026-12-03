@@ -2844,6 +2844,109 @@ test_review_in_observation_records_the_decision_and_previews_the_publication() {
   assert_eq 1 "$(sim_entries | jq '[.[] | select(.project_id == 23)] | length')" "published later through the same path"
 }
 
+test_review_part_bounds_are_whole_seconds_before_they_are_checked() {
+  local id total
+  reset_sim
+  sync_config false
+  alternate_for_an_hour
+  review_at 10:05:00
+  id=$(pending_ids)
+  total=$(state_sum)
+  review_at 10:05:00 "$id" --part 22 2026-12-03T09:05:00.2-03:00 2026-12-03T09:05:00.9-03:00
+  assert_eq 1 "$RC" "a part that is empty once truncated to seconds is refused"
+  assert_eq "$total" "$(state_sum)" "state unchanged"
+}
+
+test_review_repeat_is_judged_by_the_effect_not_the_argument_text() {
+  local id
+  reset_sim
+  sync_config false
+  alternate_for_an_hour
+  review_at 10:05:00
+  id=$(pending_ids)
+  review_at 10:05:00 "$id" --part 22 09:00 09:40 --part 23 09:40 10:00
+  assert_eq 0 "$RC" "decision exit"
+  review_at 10:05:00 "$id" --part "Data Consulting" 09:00:00 09:40:00 --part 23 09:40:00 10:00:00
+  assert_eq 0 "$RC" "the same effect written differently is a repeat: $(<"$ERR")"
+  review_at 10:05:00 "$id" --part 22 09:00 09:30 --part 23 09:30 10:00
+  assert_eq 1 "$RC" "a different effect is still refused"
+}
+
+test_review_a_window_across_midnight_needs_iso_bounds_and_says_so() {
+  local id
+  reset_sim
+  sync_config false
+  write_state '{"activity":{"uncertain":[{"start":"2027-01-01T02:50:00Z","end":"2027-01-01T03:10:00Z","reason":"alternation","project_id":22,"other_project_ids":[23]}]}}'
+  review_at 2027-01-01T01:00:00-03:00
+  id=$(pending_ids)
+  review_at 2027-01-01T01:00:00-03:00 "$id" --part 22 23:50 00:00 --part 23 00:00 00:10
+  assert_eq 1 "$RC" "clock times cannot cross midnight"
+  assert_in "$ERR" "ISO" "the error names the way out"
+  review_at 2027-01-01T01:00:00-03:00 "$id" --part 22 2026-12-31T23:50:00-03:00 2027-01-01T00:00:00-03:00 --part 23 2027-01-01T00:00:00-03:00 2027-01-01T00:10:00-03:00
+  assert_eq 0 "$RC" "ISO bounds decide it: $(<"$ERR")"
+}
+
+test_review_arguments_never_crash_or_echo_control_characters() {
+  local id total
+  reset_sim
+  sync_config false
+  alternate_for_an_hour
+  review_at 10:05:00
+  id=$(pending_ids)
+  total=$(state_sum)
+  review_at 10:05:00 "$id" --confirm 22 --first-minutes 10000000000000
+  assert_eq 1 "$RC" "a huge --first-minutes is refused"
+  assert_not_in "$ERR" "Traceback" "no Python traceback"
+  assert_in "$ERR" "track: " "the CLI's message format"
+  review_at 10:05:00 "$(printf '\033]0;x\007\033[2J')" --discard
+  assert_eq 1 "$RC" "a malformed id is refused"
+  [[ "$(<"$ERR")" != *$'\033'* ]] || fail "the id was echoed raw: $(<"$ERR")"
+  assert_eq "$total" "$(state_sum)" "state unchanged"
+}
+
+test_review_decisions_are_forgotten_after_the_recheck_window() {
+  local id
+  reset_sim
+  sync_config false
+  alternate_for_an_hour
+  review_at 10:05:00
+  id=$(pending_ids)
+  review_at 10:05:00 "$id" --discard
+  assert_eq 0 "$RC" "decision exit"
+  assert_eq 1 "$(state_q '.reviewed | length')" "the decision is recorded"
+  sync_at 2026-12-05T10:00:00-03:00
+  assert_eq 0 "$(state_q '.reviewed | length')" "an old decision is pruned by the sync"
+}
+
+test_review_list_applies_spooled_signals_before_listing() {
+  local t1=/dev/ttys051 t2=/dev/ttys052 holder spool="$TEST_HOME/.agents/state/track/spool"
+  reset_sim
+  write_config false
+  rm -f "$spool" "$spool".merging.* "$TEST_HOME/.agents/state/track/lost"
+  sig 09:00:00 zsh command "$t1"
+  python3 -I -c 'import fcntl, os, sys, time
+fd = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR, 0o600)
+fcntl.flock(fd, fcntl.LOCK_EX)
+print("held", flush=True)
+time.sleep(30)' "$(dirname -- "$STATE_FILE")/lock" >"$TEST_ROOT_REAL/held" &
+  holder=$!
+  for _ in $(seq 50); do [[ -s "$TEST_ROOT_REAL/held" ]] && break; sleep 0.1; done
+  SIG_DIR="$P/bladecp" sig 09:05:00 zsh command "$t2"
+  sig 09:07:00 zsh command "$t1"
+  kill -9 "$holder"
+  wait "$holder" 2>/dev/null || true
+  assert_eq 2 "$(wc -l <"$spool" | tr -d ' ')" "both signals wait in the spool"
+  review_at 09:10:00
+  assert_eq 0 "$RC" "list exit"
+  assert_eq 1 "$(pending_ids | wc -l | tr -d ' ')" "the listing applies the spool and shows the window it closes"
+}
+
+run_test "review part bounds are whole seconds before they are checked" test_review_part_bounds_are_whole_seconds_before_they_are_checked
+run_test "review repeat is judged by the effect, not the argument text" test_review_repeat_is_judged_by_the_effect_not_the_argument_text
+run_test "review a window across midnight needs ISO bounds and says so" test_review_a_window_across_midnight_needs_iso_bounds_and_says_so
+run_test "review arguments never crash or echo control characters" test_review_arguments_never_crash_or_echo_control_characters
+run_test "review decisions are forgotten after the recheck window" test_review_decisions_are_forgotten_after_the_recheck_window
+run_test "review list applies spooled signals before listing" test_review_list_applies_spooled_signals_before_listing
 run_test "A06 one pending item; a proportion alone keeps it open; bounds give 40 and 20 minutes once" test_a06_one_pending_proportion_keeps_it_open_bounds_make_two_entries_once
 run_test "A06 two tabs of one project count one hour" test_a06_two_tabs_of_one_project_count_one_hour
 run_test "A06 split bounds must fit the window and not overlap" test_a06_split_bounds_must_fit_the_window_and_not_overlap
