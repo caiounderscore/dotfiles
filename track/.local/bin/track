@@ -30,6 +30,9 @@ CREATED_WITH = "dotfiles-track"
 MANIFEST = ".task-workspace.json"
 MUTATING = {"start", "stop", "pause", "resume", "switch", "add"}
 MAX_PAGES = 50
+PAGE_CAP = 1000
+LOOKBACK = timedelta(days=7)
+MAX_RATE = Decimal(1000000)
 LABELS = {"remote": "remoto", "onsite": "presencial"}
 
 
@@ -321,24 +324,28 @@ class Provider:
             page += 1
 
     def time_entries(self, start, end):
-        """The user's own entries starting in [start, end]: GET only. Returns (entries, problem or None)."""
+        """The user's own entries starting in [start, end]: GET only. Returns (entries, problems)."""
         window = "start_date=%s&end_date=%s" % (urllib.parse.quote(utc(start)), urllib.parse.quote(utc(end)))
-        out, seen = [], set()
+        out, seen, problems = [], set(), []
         for page in range(1, MAX_PAGES + 1):
             try:
                 batch = self.call("GET", "/me/time_entries?%s&page=%d" % (window, page))
             except Fail as err:
                 if page == 1:
                     raise
-                return out, "page %d failed (%s)" % (page, err)
-            if isinstance(batch, dict):
-                batch = batch.get("items")
-            fresh = [e for e in batch or [] if isinstance(e, dict) and e.get("id") is not None and e["id"] not in seen]
+                return out, problems + ["page %d failed (%s)" % (page, err)]
+            if isinstance(batch, dict) and "items" in batch:
+                batch = batch["items"]
+            if not isinstance(batch, list):
+                return out, problems + ["page %d is not a list of entries" % page]
+            if len(batch) >= PAGE_CAP:  # shortcut: assumes Track caps a page at 1000 rows (unverified); a full page may hide more
+                problems.append("page %d holds %d rows, the presumed cap; the result may be truncated" % (page, len(batch)))
+            fresh = [e for e in batch if isinstance(e, dict) and e.get("id") is not None and e["id"] not in seen]
             if not fresh:
-                return out, None  # an empty or repeated page ends the walk
+                return out, problems  # an empty or repeated page ends the walk
             seen.update(e["id"] for e in fresh)
             out += fresh
-        return out, "stopped after %d pages" % MAX_PAGES
+        return out, problems + ["stopped after %d pages" % MAX_PAGES]
 
 
 # ---------------------------------------------------------------- helpers
@@ -581,6 +588,11 @@ def fmt_dur(secs):
     return "%dh%02dm%02ds" % (secs // 3600, secs % 3600 // 60, secs % 60)
 
 
+def clean(text):
+    """Printable characters only: a label from the map or the provider never injects escapes or lines."""
+    return "".join(ch for ch in str(text) if ch.isprintable())
+
+
 def money(value):
     return "R$ " + "{:,.2f}".format(value).translate({ord(","): ".", ord("."): ","})
 
@@ -623,12 +635,12 @@ def report_days(prov, args):
 
 
 def entry_labels(cfg, e):
+    """(client_id, client, project_id, project); the client is None unless the map knows the project."""
     pid = e.get("project_id") or e.get("pid")
-    known = next((p for p in cfg["projects"] if p.get("project_id") == pid), {})
-    cid = e.get("client_id") or known.get("client_id")
-    client = known.get("client") or e.get("client_name") or "client id %s" % cid
-    project = known.get("project") or e.get("project_name") or "project id %s" % pid
-    return cid, client, pid, project
+    known = next((p for p in cfg["projects"] if pid is not None and p.get("project_id") == pid), None)
+    if not known:
+        return None, None, pid, "sem projeto" if pid is None else "project id %s" % clean(pid)
+    return known.get("client_id"), clean(known.get("client", "")), pid, clean(known.get("project", ""))
 
 
 def wanted(flt, ident, name):
@@ -648,20 +660,31 @@ def rate_for(cfg, client_id, modality, day):
     hits = [r for r in cfg.get("rates") or [] if r.get("client_id") == client_id and r.get("modality") == modality
             and (not r.get("from") or r["from"] <= day) and (not r.get("to") or day <= r["to"])]
     try:
-        return Decimal(str(hits[0]["hourly"])) if len(hits) == 1 else None  # two valid rates: pending, never a guess
+        rate = Decimal(str(hits[0]["hourly"])) if len(hits) == 1 else None  # two valid rates: pending, never a guess
+        return rate if rate is not None and rate.is_finite() and 0 < rate < MAX_RATE else None
     except (InvalidOperation, KeyError):
         return None
 
 
 def cmd_report(cfg, args):
+    if args.kind == "espelho" and not args.client:
+        raise Fail("espelho requires --client: the mirror is a document for one client")
     prov, tz = Provider(cfg), report_tz(cfg)
     first, end = report_days(prov, args)
     p_start = datetime.combine(first, dtime(), tz).astimezone(timezone.utc)
     p_end = datetime.combine(end, dtime(), tz).astimezone(timezone.utc)
-    # shortcut: entries are looked up from one day before the period; one that started earlier is missed, widen if Track allows longer ones.
-    entries, problem = prov.time_entries(p_start - timedelta(days=1), p_end)
-    problems = [problem] if problem else []
-    segs, opens, skipped = [], [], 0
+    since = p_start - LOOKBACK
+    # shortcut: a finished entry that started more than 7 days before the period is missed, widen if Track allows longer ones.
+    # A running timer of any age is read from the current-timer endpoint.
+    entries, problems = prov.time_entries(since, p_end)
+    try:
+        cur = prov.current()
+        if isinstance(cur, dict) and cur.get("id") is not None and cur["id"] not in {e["id"] for e in entries}:
+            entries.append(cur)
+    except Fail as err:
+        problems.append("current timer unavailable (%s)" % err)
+    filtered = bool(args.client or args.project)
+    segs, opens, skipped, outside = [], [], 0, [0, 0]
     for e in entries:
         if e.get("server_deleted_at"):
             continue
@@ -672,23 +695,37 @@ def cmd_report(cfg, args):
         except (Fail, KeyError, TypeError, AttributeError):
             skipped += 1
             continue
+        if finish < begin:
+            skipped += 1
+            continue
         a, b = max(begin, p_start), min(finish, p_end)
+        if b <= a:
+            continue
         cid, client, pid, project = entry_labels(cfg, e)
-        if b <= a or not wanted(args.client, cid, client) or not wanted(args.project, pid, project):
+        if client is None and filtered:  # no project, or a project the map does not know: never under a client
+            outside[0] += 1
+            outside[1] += int((b - a).total_seconds())
+            continue
+        if client is not None and not (wanted(args.client, cid, client) and wanted(args.project, pid, project)):
             continue
         mod, why = modality_of(cfg, e)
-        seg = dict(id=e["id"], cid=cid, project=project, a=a, b=b, mod=mod, why=why, secs=int((b - a).total_seconds()))
+        seg = dict(id=e["id"], cid=cid, project=project, a=a, b=b, mod=mod, why=why, secs=int((b - a).total_seconds()),
+                   day=begin.astimezone(tz).strftime("%Y-%m-%d"))
         (opens if running else segs).append(seg)
     if skipped:
-        problems.append("%d unreadable entries ignored" % skipped)
+        problems.append("%d unreadable or inconsistent entries ignored" % skipped)
     segs.sort(key=lambda s: (s["a"], s["id"]))
 
     def local(dt, fmt):
         return dt.astimezone(tz).strftime(fmt)
 
+    def label(m):
+        return clean(LABELS.get(m, m))
+
     title = {"espelho": "Espelho de horas", "interno": "Relatório interno", "bladecp": "Alocação de tempo"}[args.kind]
     print("%s\nPeríodo: %s a %s (%s)" % (title, first.strftime("%d/%m/%Y"), (end - timedelta(days=1)).strftime("%d/%m/%Y"),
-                                        cfg.get("timezone", "America/Sao_Paulo")))
+                                        clean(cfg.get("timezone", "America/Sao_Paulo"))))
+    print("Entradas consultadas desde: %s" % local(since, "%d/%m/%Y"))
     if problems:
         print("RELATÓRIO INCOMPLETO: %s" % "; ".join(problems))
     if args.kind == "bladecp":  # time only, by local day and project; never money
@@ -708,15 +745,15 @@ def cmd_report(cfg, args):
     else:
         done = [s for s in segs if s["mod"]]
         for s in done:
-            print("%s  %s  %s  %s-%s  %s" % (local(s["a"], "%d/%m/%Y"), s["project"], LABELS.get(s["mod"], s["mod"]),
+            print("%s  %s  %s  %s-%s  %s" % (local(s["a"], "%d/%m/%Y"), s["project"], label(s["mod"]),
                                               local(s["a"], "%H:%M:%S"), local(s["b"], "%H:%M:%S"), fmt_dur(s["secs"])))
         for m in cfg.get("modality_tags") or {"remote": 0, "onsite": 0}:
-            print("Subtotal %s: %s" % (LABELS.get(m, m), fmt_dur(sum(s["secs"] for s in done if s["mod"] == m))))
+            print("Subtotal %s: %s" % (label(m), fmt_dur(sum(s["secs"] for s in done if s["mod"] == m))))
         print("Total: %s" % fmt_dur(sum(s["secs"] for s in done)))
         if args.kind == "interno":
             groups, pending = {}, {}
             for s in done:
-                rate = rate_for(cfg, s["cid"], s["mod"], local(s["a"], "%Y-%m-%d"))
+                rate = rate_for(cfg, s["cid"], s["mod"], s["day"])
                 bucket, key = (pending, s["mod"]) if rate is None else (groups, (s["mod"], rate))
                 bucket[key] = bucket.get(key, 0) + s["secs"]
             print("Tarifas e honorários (BRL):")
@@ -724,9 +761,9 @@ def cmd_report(cfg, args):
             for (m, rate), secs in sorted(groups.items()):
                 value = (Decimal(secs) * rate / 3600).quantize(Decimal("0.01"), ROUND_HALF_UP)
                 confirmed += value
-                print("  %s: %s x %s/h = %s" % (LABELS.get(m, m), fmt_dur(secs), money(rate), money(value)))
+                print("  %s: %s x %s/h = %s" % (label(m), fmt_dur(secs), money(rate), money(value)))
             for m, secs in sorted(pending.items()):
-                print("  %s: %s sem tarifa vigente = valor pendente" % (LABELS.get(m, m), fmt_dur(secs)))
+                print("  %s: %s sem tarifa vigente = valor pendente" % (label(m), fmt_dur(secs)))
             print("Honorários confirmados: %s" % money(confirmed))
         todo = [s for s in segs if not s["mod"]]
         if todo:
@@ -734,7 +771,10 @@ def cmd_report(cfg, args):
             for s in todo:
                 print("  %s  %s  %s-%s  %s  (%s)" % (local(s["a"], "%d/%m/%Y"), s["project"], local(s["a"], "%H:%M:%S"),
                                                      local(s["b"], "%H:%M:%S"), fmt_dur(s["secs"]), s["why"]))
+            print("Total para classificar: %s" % fmt_dur(sum(s["secs"] for s in todo)))
     print("Entradas consideradas: %d" % len(segs))
+    if outside[0]:
+        print("Fora do mapa: %d entrada(s), %s" % (outside[0], fmt_dur(outside[1])))
     if opens:
         print("Em aberto (fora do total confirmado):")
         for s in opens:

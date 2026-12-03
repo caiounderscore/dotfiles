@@ -5,8 +5,8 @@
   "timezone": "America/Sao_Paulo",
   "modality_tags": {"remote": "remote", "onsite": "onsite"},
   "rates": [
-    {"client_id": 2000003, "modality": "remote", "hourly": "250.00", "from": "2026-01-01", "to": null},
-    {"client_id": 2000003, "modality": "onsite", "hourly": "250.00", "from": "2026-01-01", "to": null}
+    {"client_id": 2000003, "modality": "remote", "hourly": "100.00", "from": "2026-01-01", "to": null},
+    {"client_id": 2000003, "modality": "onsite", "hourly": "100.00", "from": "2026-01-01", "to": null}
   ],
   "keychain": {"service": "track-api-token", "account": "default"},
   "projects": [
