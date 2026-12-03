@@ -23,6 +23,18 @@ for command_name in curl git jq python3; do
   }
 done
 
+# One run at a time: parallel runs of this suite have exhausted the machine's memory.
+RUN_LOCK="${TMPDIR:-/tmp}/dotfiles-track-run-$(id -u).lock"
+readonly RUN_LOCK
+if ! mkdir -- "$RUN_LOCK" 2>/dev/null; then
+  if kill -0 "$(cat -- "$RUN_LOCK/pid" 2>/dev/null)" 2>/dev/null; then
+    printf 'test-track: another run is in progress (pid %s); run one at a time\n' "$(cat -- "$RUN_LOCK/pid")" >&2
+    exit 1
+  fi
+  mkdir -p -- "$RUN_LOCK"  # a stale lock left by a killed run
+fi
+printf '%s\n' "$$" >"$RUN_LOCK/pid"
+
 TEST_ROOT=$(mktemp -d /tmp/dotfiles-track.XXXXXX)
 readonly TEST_ROOT
 TEST_ROOT_REAL=$(cd -- "$TEST_ROOT" && pwd -P)
@@ -52,6 +64,7 @@ cleanup() {
     return
   fi
   rm -r -- "$TEST_ROOT"
+  rm -f -- "$RUN_LOCK/pid" && rmdir -- "$RUN_LOCK" 2>/dev/null || true
 }
 trap cleanup EXIT
 
@@ -1290,12 +1303,22 @@ time.sleep(60)' "$(dirname -- "$STATE_FILE")/lock" >"$TEST_ROOT_REAL/held" &
 
 # ---------------------------------------------------------------- FocusBreaks (A16)
 
+# The Swift build peaks near 900 MB, so the binary is cached per user and per source hash: a second run compiles nothing.
 focus_build() {
   [[ -x "$DRIVER_BIN" ]] && return 0
   command -v swiftc >/dev/null 2>&1 || { SKIP_REASON="swiftc is not available, so the real FocusBreaks coordinator cannot be built"; return 1; }
-  swiftc -parse-as-library -swift-version 6 -module-cache-path "$TEST_ROOT_REAL/swift-modules" \
-    "$SOURCE_REPO"/apps/FocusBreaks/Sources/FocusBreakCore/*.swift "$DRIVER_SOURCE" -o "$DRIVER_BIN" \
-    >"$TEST_ROOT_REAL/swiftc.log" 2>&1 || fail "the FocusBreaks coordinator build failed: $(head -5 "$TEST_ROOT_REAL/swiftc.log")"
+  local sources=("$SOURCE_REPO"/apps/FocusBreaks/Sources/FocusBreakCore/*.swift "$DRIVER_SOURCE") cache cached
+  cache="${TMPDIR:-/tmp}/dotfiles-track-cache-$(id -u)"
+  [[ -d "$cache" ]] || mkdir -m 700 -- "$cache"
+  [[ -O "$cache" && ! -L "$cache" ]] || fail "the driver cache is not a directory owned by this user: $cache"
+  cached="$cache/focus-driver-$(cat -- "${sources[@]}" | shasum -a 256 | cut -c1-16)"
+  if [[ ! -x "$cached" ]]; then
+    swiftc -parse-as-library -swift-version 6 -module-cache-path "$TEST_ROOT_REAL/swift-modules" \
+      "${sources[@]}" -o "$cached.$$" \
+      >"$TEST_ROOT_REAL/swiftc.log" 2>&1 || fail "the FocusBreaks coordinator build failed: $(head -5 "$TEST_ROOT_REAL/swiftc.log")"
+    mv -f -- "$cached.$$" "$cached"
+  fi
+  cp -- "$cached" "$DRIVER_BIN"
 }
 
 # focus_up NAME: the real coordinator, socket and recovery file in a temp directory; track reads it through FOCUS_DIR.
