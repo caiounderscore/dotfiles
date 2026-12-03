@@ -3,6 +3,7 @@
   "workspace_id": 1000001,
   "description": "Consultoria de infraestrutura",
   "timezone": "America/Sao_Paulo",
+  "idle_seconds": 600,
   "modality_tags": {"remote": "remote", "onsite": "onsite"},
   "rates": [
     {"client_id": 2000003, "modality": "remote", "hourly": "100.00", "from": "2026-01-01", "to": null},

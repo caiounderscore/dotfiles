@@ -3,7 +3,7 @@
 # Toggl and records every request; a fake `security` plays the Keychain. Git and
 # the filesystem are real, under one disposable root. Nothing here touches the
 # real Keychain, the real ~/.config, or api.track.toggl.com.
-# shellcheck disable=SC2030,SC2031,SC2012
+# shellcheck disable=SC2030,SC2031,SC2012,SC2010,SC2016
 # (the concurrency test runs two commands in subshells with their own OUT and ERR)
 set -Eeuo pipefail
 
@@ -250,7 +250,11 @@ run_in() {
   local dir="$1"
   shift
   RC=0
+  # TRACK_NOW_T, TRACK_TAB_T and TRACK_FOREGROUND_T inject the clock, the tab and the platform's foreground metadata;
+  # FocusBreaks is read from a directory that does not exist unless a test points FOCUS_DIR at the real coordinator's.
   (cd -- "$dir" && HOME="$TEST_HOME" PATH="$STUBS:$PATH" TRACK_API_BASE="${TRACK_API_BASE_OVERRIDE:-$SIM_URL/api/v9}" \
+    TRACK_NOW="${TRACK_NOW_T:-}" TRACK_TAB="${TRACK_TAB_T:-}" TRACK_FOREGROUND="${TRACK_FOREGROUND_T:-}" \
+    TRACK_FOCUSBREAKS_DIR="${FOCUS_DIR:-$TEST_ROOT_REAL/no-focusbreaks}" \
     FAKE_SECURITY_LOG="$SECURITY_LOG" FAKE_TOKEN_FILE="$TOKEN_FILE" track "$@") >"$OUT" 2>"$ERR" || RC=$?
 }
 
@@ -1059,12 +1063,436 @@ test_f11_example_rates_are_fictitious() {
   jq -e '[.rates[].hourly] | length > 0 and all(. == "100.00")' "$EXAMPLE_CONFIG" >/dev/null || fail "example rates must be 100.00"
 }
 
+# ---------------------------------------------------------------- activity (ticket 03)
+
+readonly MARK_PROMPT="SYNTH_PROMPT_7c1d9e"
+readonly MARK_COMMAND="SYNTH_COMMAND_52ab31"
+readonly HOOK_FILE="$SOURCE_REPO/zsh/.track-hooks.zsh"
+readonly DRIVER_SOURCE="$SCRIPT_DIR/track-focus-driver.swift"
+readonly DRIVER_BIN="$TEST_ROOT_REAL/focus-driver"
+SKIP_REASON=""
+
+# tstamp TIME: a bare HH:MM:SS is 2026-12-03 in Sao Paulo (-03:00); a full ISO time passes through.
+tstamp() { case "$1" in *T*) printf '%s' "$1" ;; *) printf '2026-12-03T%s-03:00' "$1" ;; esac; }
+# sig TIME SOURCE KIND TAB: sends one signal; the tab is the foreground one unless FG_JSON says otherwise.
+# SIG_DIR picks the working directory, SIG_STDIN a hook payload file.
+sig() {
+  local fg="${FG_JSON:-$(jq -nc --arg t "$4" '{status: "ok", tab: $t}')}"
+  TRACK_NOW_T="$(tstamp "$1")" TRACK_TAB_T="$4" TRACK_FOREGROUND_T="$fg" \
+    run_in "${SIG_DIR:-$P/padoque}" signal --source "$2" --kind "$3" <"${SIG_STDIN:-/dev/null}"
+}
+status_at() { TRACK_NOW_T="$(tstamp "$1")" run_in "${SIG_DIR:-$P/padoque}" status; }
+state_q() { jq -cS "$1" "$STATE_FILE"; }
+state_sum() { shasum <"$STATE_FILE"; }
+request_count() { wc -l <"$REQUEST_LOG" | tr -d ' '; }
+no_interval() { [[ "$(jq -c '.activity.interval // null' "$STATE_FILE" 2>/dev/null || echo null)" == null ]]; }
+assert_markers_absent() {
+  local mark
+  for mark in "$MARK_PROMPT" "$MARK_COMMAND"; do
+    ! grep -rqF -- "$mark" "$TEST_HOME" "$REQUEST_LOG" "$SECURITY_LOG" "$OUT" "$ERR" || fail "synthetic marker $mark leaked"
+  done
+}
+
+test_a04_only_a_foreground_human_action_opens_one_interval() {
+  reset_sim
+  write_config false
+  local tab=/dev/ttys041 payload="$TEST_ROOT_REAL/payload.json" before_requests before
+  jq -nc --arg p "$MARK_PROMPT $MARK_COMMAND" --arg cwd "$P/padoque" \
+    '{session_id: "s-1", cwd: $cwd, hook_event_name: "UserPromptSubmit", prompt: $p}' >"$payload"
+  before_requests=$(request_count)
+  export SIG_DIR="$TEST_HOME" SIG_STDIN="$payload"  # the payload's cwd, not the process directory, names the project
+
+  local kind
+  for kind in open chpwd focus; do sig 10:00:00 zsh "$kind" "$tab"; assert_eq 0 "$RC" "$kind exit"; done
+  for kind in stop tool; do sig 10:00:30 claude "$kind" "$tab"; assert_eq 0 "$RC" "$kind exit"; done
+  no_interval || fail "opening a tab, navigating, an autonomous tool or a finished response opened an interval"
+  sig 10:04:00 claude prompt "$tab"
+  assert_eq 0 "$RC" "prompt exit"
+  assert_eq '"2026-12-03T13:04:00Z"' "$(state_q .activity.interval.start)" "the human action opens the interval at its own time"
+  assert_eq 22 "$(state_q .activity.interval.project_id)" "project resolved from the payload's cwd"
+  before=$(state_sum)
+  sig 10:04:00 claude prompt "$tab"
+  assert_eq "$before" "$(state_sum)" "a duplicate event adds zero transitions"
+  sig 10:05:00 claude stop "$tab"
+  sig 10:05:00 claude tool "$tab"
+  assert_eq "$before" "$(state_sum)" "a response end or an autonomous tool prolongs nothing"
+  SIG_DIR="$P/padoque" sig 10:06:00 zsh command "$tab"
+  assert_eq '"2026-12-03T13:04:00Z"' "$(state_q .activity.interval.start)" "a later action extends, never reopens"
+  assert_eq '"2026-12-03T13:06:00Z"' "$(state_q .activity.interval.last)" "last proven work"
+  assert_eq null "$(state_q '.activity.closed // null')" "one interval, none closed"
+
+  # Uncertain origin: the platform cannot say which tab is selected.
+  FG_JSON='{"status":"ambiguous"}' sig 10:07:00 claude prompt "$tab"
+  assert_eq '"2026-12-03T13:06:00Z"' "$(state_q .activity.interval.last)" "an uncertain origin proves no work"
+  assert_eq 1 "$(state_q '.activity.candidates | length')" "the uncertain action is kept as a candidate"
+  FG_JSON="$(jq -nc '{status: "ok", tab: "/dev/ttys999"}')" sig 10:07:30 claude prompt "$tab"
+  assert_eq 2 "$(state_q '.activity.candidates | length')" "a tab that is not selected is a candidate too"
+  assert_eq '"2026-12-03T13:06:00Z"' "$(state_q .activity.interval.last)" "a background tab proves no work"
+  assert_eq "$before_requests" "$(request_count)" "signals never touch the network"
+  status_at 10:08:00
+  assert_eq 0 "$RC" "status exit"
+  assert_in "$OUT" "origin uncertain" "status explains the limitation"
+  assert_in "$OUT" "zero confirmed hours" "status says the candidate yields no hours"
+  assert_eq 0 "$(mutations)" "zero provider mutations"
+  assert_markers_absent
+  unset SIG_DIR SIG_STDIN
+}
+
+test_zsh_hooks_never_forward_the_command_line_and_never_block() {
+  local bin="$TEST_ROOT_REAL/hookbin" log="$TEST_ROOT_REAL/hook.log" started elapsed
+  mkdir -p "$bin"
+  cat >"$bin/track" <<'EOF'
+#!/usr/bin/env bash
+printf 'argv:%s\n' "$*" >>"$HOOK_LOG"
+sleep "${HOOK_STUB_SLEEP:-0}"
+EOF
+  chmod +x "$bin/track"
+  : >"$log"
+  started=$(date +%s)
+  HOOK_LOG="$log" HOOK_STUB_SLEEP=3 PATH="$bin:$PATH" zsh -f -i -c \
+    "source '$HOOK_FILE'; _track_preexec '$MARK_COMMAND --secret-flag'" >"$OUT" 2>"$ERR" </dev/null || fail "hook shell failed"
+  elapsed=$(($(date +%s) - started))
+  [[ $elapsed -le 2 ]] || fail "the hook delayed the prompt for ${elapsed}s"
+  for _ in $(seq 50); do grep -q 'kind command' "$log" && grep -q 'kind exit' "$log" && break; sleep 0.1; done
+  assert_in "$log" "argv:signal --source zsh --kind command" "preexec signals a command"
+  assert_in "$log" "argv:signal --source zsh --kind exit" "leaving the shell signals an exit"
+  assert_not_in "$log" "$MARK_COMMAND" "the command line is never forwarded"
+  assert_not_in "$log" "secret-flag" "no part of the command line is forwarded"
+  assert_not_in "$OUT" "$MARK_COMMAND" "nothing on stdout"
+  # A missing binary costs nothing: no functions, no hooks, exit 0.
+  env -i HOME="$TEST_HOME" PATH=/usr/bin:/bin zsh -f -i -c "source '$HOOK_FILE'; print -r -- \${+functions[_track_preexec]}" \
+    >"$OUT" 2>"$ERR" </dev/null || fail "sourcing without track failed"
+  assert_eq 0 "$(<"$OUT")" "no hook is installed without the binary"
+  assert_in "$SOURCE_REPO/zsh/.zshrc" ".track-hooks.zsh" "the zsh config sources the hooks file"
+}
+
+test_a05_switch_closes_a_and_opens_b_at_the_first_action_in_b() {
+  reset_sim
+  write_config false
+  local ta=/dev/ttys001 tb=/dev/ttys002 before
+  sig 09:00:00 zsh command "$ta"; sig 09:09:00 zsh command "$ta"; sig 09:18:00 zsh command "$ta"
+  SIG_DIR="$P/bladecp" sig 09:20:00 zsh command "$tb"
+  SIG_DIR="$P/bladecp" sig 09:27:00 zsh command "$tb"
+  SIG_DIR="$P/bladecp" sig 09:34:00 zsh command "$tb"
+  before=$(state_sum)
+  SIG_DIR="$P/bladecp" sig 09:34:00 zsh command "$tb"
+  SIG_DIR="$P/bladecp" sig 09:35:00 zsh focus "$ta"
+  assert_eq "$before" "$(state_sum)" "a repeated event and a focus change add zero transitions"
+  status_at 09:36:00
+  assert_in "$OUT" "pending switch: BladeCP / Platform Engineering since 09:20:00" "the switch waits for the end of the block"
+  TRACK_NOW_T="$(tstamp 09:40:00)" run_in "$P/padoque" pause
+  assert_eq 0 "$RC" "pause exit"
+  assert_eq '[[22,"2026-12-03T12:00:00Z","2026-12-03T12:20:00Z","switch"],[23,"2026-12-03T12:20:00Z","2026-12-03T12:40:00Z","pause"]]' \
+    "$(state_q '[.activity.closed[] | [.project_id, .start, .end, .reason]]')" "A ends at 09:20, B runs 09:20 to 09:40"
+  no_interval || fail "the pause closes the block"
+  status_at 09:41:00
+  assert_line "$OUT" "closed: Padoque / Data Consulting 09:00:00-09:20:00 1200s (switch)" "preview of A"
+  assert_line "$OUT" "closed: BladeCP / Platform Engineering 09:20:00-09:40:00 1200s (pause)" "preview of B"
+  assert_eq 0 "$(mutations)" "the simulated Track received zero mutations"
+}
+
+test_a05_return_to_a_is_one_uncertain_window_not_a_switch() {
+  reset_sim
+  write_config false
+  local ta=/dev/ttys001 tb=/dev/ttys002
+  sig 09:00:00 zsh command "$ta"
+  SIG_DIR="$P/bladecp" sig 09:05:00 zsh command "$tb"
+  SIG_DIR="$P/bladecp" sig 09:08:00 zsh command "$tb"
+  sig 09:12:00 zsh command "$ta"
+  assert_eq 22 "$(state_q .activity.interval.project_id)" "A continues"
+  assert_eq '[["2026-12-03T12:05:00Z","2026-12-03T12:12:00Z","alternation"]]' \
+    "$(state_q '[.activity.uncertain[] | [.start, .end, .reason]]')" "A to B to A leaves one window for review"
+  no_interval && fail "A is still open"
+  assert_eq null "$(state_q '.activity.closed // null')" "nothing is closed or split on a guess"
+}
+
+test_idle_cuts_at_the_last_proven_work_and_flags_the_gap() {
+  reset_sim
+  write_config false
+  local tab=/dev/ttys003
+  sig 14:00:00 zsh command "$tab"; sig 14:02:00 zsh command "$tab"
+  status_at 14:11:59
+  no_interval && fail "still open one second before the deadline"
+  status_at 14:12:00
+  assert_line "$OUT" "closed: Padoque / Data Consulting 14:00:00-14:02:00 120s (idle)" "ten minutes after the last work the interval ends at the last work"
+  sig 14:20:00 zsh command "$tab"
+  assert_eq '"2026-12-03T17:20:00Z"' "$(state_q .activity.interval.start)" "a new interval opens at the new action"
+  assert_eq '[["2026-12-03T17:02:00Z","2026-12-03T17:20:00Z","idle"]]' \
+    "$(state_q '[.activity.uncertain[] | [.start, .end, .reason]]')" "14:02 to 14:20 is flagged, never counted"
+  jq '.idle_seconds = 300' "$CONFIG_FILE" >"$CONFIG_FILE.new" && mv "$CONFIG_FILE.new" "$CONFIG_FILE"
+  sig 14:24:00 zsh command "$tab"
+  status_at 14:29:00
+  assert_line "$OUT" "closed: Padoque / Data Consulting 14:20:00-14:24:00 240s (idle)" "the limit is configurable"
+  write_config false
+  assert_eq 0 "$(mutations)" "zero provider mutations"
+}
+
+test_a08_other_tab_and_response_end_keep_the_interval_and_recovery_ends_at_last_work() {
+  local t1=/dev/ttys011 t2=/dev/ttys012 scenario
+  reset_sim
+  write_config false
+  sig 15:00:00 zsh command "$t1"; sig 15:04:00 zsh command "$t2"
+  sig 15:08:00 zsh exit "$t2"
+  sig 15:09:00 claude stop "$t1"
+  sig 15:12:00 zsh command "$t1"
+  no_interval && fail "closing another tab or finishing a response ended the interval"
+  assert_eq '"2026-12-03T18:12:00Z"' "$(state_q .activity.interval.last)" "last proven work 15:12"
+
+  for scenario in exit sleep crash; do
+    reset_sim
+    write_config false
+    sig 15:00:00 zsh command "$t1"; sig 15:06:00 zsh command "$t1"; sig 15:12:00 zsh command "$t1"
+    case "$scenario" in
+      exit) sig 15:30:00 zsh exit "$t1" ;;
+      sleep) : ;;  # no event reaches the CLI while the Mac sleeps without network
+      crash)
+        python3 -c 'import fcntl, os, sys, time
+fd = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR, 0o600)
+fcntl.flock(fd, fcntl.LOCK_EX)
+print("held", flush=True)
+time.sleep(60)' "$(dirname -- "$STATE_FILE")/lock" >"$TEST_ROOT_REAL/held" &
+        local holder=$!
+        for _ in $(seq 50); do [[ -s "$TEST_ROOT_REAL/held" ]] && break; sleep 0.1; done
+        kill -9 "$holder"
+        wait "$holder" 2>/dev/null || true
+        ;;
+    esac
+    local before_requests
+    before_requests=$(request_count)
+    sig 16:00:00 zsh command "$t1"
+    assert_eq 0 "$RC" "$scenario: the first action after the gap"
+    assert_eq '[["2026-12-03T18:00:00Z","2026-12-03T18:12:00Z"]]' "$(state_q '[.activity.closed[] | [.start, .end]]')" "$scenario: the proven interval ends at 15:12"
+    assert_eq '"2026-12-03T19:00:00Z"' "$(state_q .activity.interval.start)" "$scenario: a new interval opens at 16:00"
+    assert_eq '[["2026-12-03T18:12:00Z","2026-12-03T19:00:00Z"]]' "$(state_q '[.activity.uncertain[] | [.start, .end]]')" \
+      "$scenario: the gap is recorded with its real window, with zero automatic minutes"
+    assert_eq "$before_requests" "$(request_count)" "$scenario: no network"
+    assert_eq 0 "$(mutations)" "$scenario: zero provider mutations"
+  done
+}
+
+# ---------------------------------------------------------------- FocusBreaks (A16)
+
+focus_build() {
+  [[ -x "$DRIVER_BIN" ]] && return 0
+  command -v swiftc >/dev/null 2>&1 || { SKIP_REASON="swiftc is not available, so the real FocusBreaks coordinator cannot be built"; return 1; }
+  swiftc -parse-as-library -swift-version 6 -module-cache-path "$TEST_ROOT_REAL/swift-modules" \
+    "$SOURCE_REPO"/apps/FocusBreaks/Sources/FocusBreakCore/*.swift "$DRIVER_SOURCE" -o "$DRIVER_BIN" \
+    >"$TEST_ROOT_REAL/swiftc.log" 2>&1 || fail "the FocusBreaks coordinator build failed: $(head -5 "$TEST_ROOT_REAL/swiftc.log")"
+}
+
+# focus_up NAME: the real coordinator, socket and recovery file in a temp directory; track reads it through FOCUS_DIR.
+focus_up() {
+  local in="$TEST_ROOT_REAL/fb-$1.in" out="$TEST_ROOT_REAL/fb-$1.out"
+  FOCUS_DIR="$TEST_ROOT_REAL/fb-$1"
+  FOCUS_STATE="$FOCUS_DIR/state/session-state.json"
+  mkdir -p "$FOCUS_DIR"
+  mkfifo "$in" "$out"
+  "$DRIVER_BIN" "$FOCUS_DIR" 2026-12-03 "$(tstamp 14:00:00)" <"$in" >"$out" 2>"$TEST_ROOT_REAL/fb-$1.err" &
+  FOCUS_PID=$!
+  SERVER_PIDS+=("$FOCUS_PID")
+  exec 7>"$in" 8<"$out"
+  read -r -u 8 FOCUS_REPLY
+  [[ "$FOCUS_REPLY" == ready ]] || fail "the coordinator did not start"
+}
+focus() {
+  printf '%s\n' "$*" >&7
+  read -r -u 8 FOCUS_REPLY
+  [[ "$FOCUS_REPLY" == ok* ]] || fail "coordinator rejected '$*': $FOCUS_REPLY"
+  FOCUS_ID=$(focus_identity)  # what the coordinator last wrote; track must never change it
+}
+focus_down() {
+  printf 'quit\n' >&7
+  read -r -u 8 FOCUS_REPLY
+  exec 7>&- 8<&-
+  wait "$FOCUS_PID" 2>/dev/null || true
+}
+focus_identity() {
+  [[ -f "$FOCUS_STATE" ]] || { echo none; return; }
+  printf '%s %s\n' "$(stat -f '%i %m %z' "$FOCUS_STATE")" "$(shasum <"$FOCUS_STATE")"
+}
+fsig() { SIG_DIR="$P/opsteam/superlogica" sig "$1" zsh command /dev/ttys200; }
+fstatus() { SIG_DIR="$P/opsteam/superlogica" status_at "$1"; }
+
+test_a16_real_coordinator_pause_resume_and_uncertain_windows() {
+  focus_build || return 0
+  reset_sim
+  write_config false
+  focus_up a16
+  focus clock "$(tstamp 14:00:00)"; focus configure; focus cmd start
+  fstatus 14:00:00
+  assert_in "$OUT" "focusbreaks: working" "the coordinator is seen"
+  [[ -f "$STATE_FILE" ]] && { no_interval || fail "entering focus alone opened an interval"; }
+  fsig 14:00:00; fsig 14:06:00; fsig 14:12:07
+  focus clock "$(tstamp 14:13:00)"; focus cmd pause
+  fstatus 14:13:00
+  assert_eq 727 "$(state_q '.activity.closed[0] | (.end | fromdate) - (.start | fromdate)')" "the pause keeps 727 seconds"
+  assert_eq '"2026-12-03T17:12:07Z"' "$(state_q '.activity.closed[0].end')" "the limit is the last proven work"
+  assert_line "$OUT" "closed: Opsteam / Superlógica 14:00:00-14:12:07 727s (focus-pause)" "preview of the first interval"
+  focus repeat   # the same pause request again
+  local before
+  before=$(state_sum)
+  fstatus 14:13:30
+  assert_eq "$before" "$(state_sum)" "a repeated pause adds zero transitions"
+  fsig 14:15:00
+  no_interval || fail "work during the pause opened an interval"
+  assert_in "$STATE_FILE" "focus hold" "the action during the pause is kept as evidence only"
+  focus clock "$(tstamp 14:20:00)"; focus cmd resume
+  local deadline
+  deadline=$(printf '%s' "$FOCUS_REPLY" | cut -d' ' -f3)
+  fstatus 14:20:00
+  no_interval || fail "resuming opened an interval by itself"
+  assert_eq 1 "$(state_q '.activity.closed | length')" "resuming adds nothing"
+  fsig 14:24:00
+  assert_eq '"2026-12-03T17:24:00Z"' "$(state_q .activity.interval.start)" "a new start at 14:24"
+  fsig 14:26:00; fsig 14:31:00; fsig 14:36:00
+  assert_eq "$FOCUS_ID" "$(focus_identity)" "observing never rewrites the recovery file"
+
+  # Scheduled reminder, snooze, skip.
+  focus due
+  fstatus "$deadline"
+  assert_eq "$FOCUS_ID" "$(focus_identity)" "reading a reminder never rewrites the recovery file"
+  assert_eq 1 "$(state_q '.activity.uncertain | length')" "the reminder flags one uncertain window"
+  assert_eq '"focus-reminder"' "$(state_q '.activity.uncertain[0].reason')" "reason"
+  assert_eq '"2026-12-03T17:36:00Z"' "$(state_q '.activity.uncertain[0].start')" "the window starts at the last proven work"
+  assert_eq 2 "$(state_q '.activity.closed | length')" "the proven part is separated"
+  fstatus "$deadline"
+  assert_eq 1 "$(state_q '.activity.uncertain | length')" "reading again flags it once"
+  focus cmd snooze; fstatus "$deadline"
+  focus cmd skip; fstatus "$deadline"
+  assert_eq 1 "$(state_q '.activity.uncertain | length')" "snooze and skip add no window"
+  no_interval || fail "snooze or skip opened an interval"
+  assert_eq 2 "$(state_q '.activity.closed | length')" "and no hours"
+  assert_eq 0 "$(mutations)" "zero provider mutations"
+  focus_down
+  FOCUS_DIR=""
+}
+
+test_a16_a_lost_revision_flags_the_window() {
+  focus_build || return 0
+  reset_sim
+  write_config false
+  focus_up lost
+  focus clock "$(tstamp 14:00:00)"; focus configure; focus cmd start
+  fsig 14:00:00; fsig 14:06:00
+  fstatus 14:06:30
+  focus clock "$(tstamp 14:10:00)"; focus cmd pause
+  focus clock "$(tstamp 14:11:00)"; focus cmd resume
+  fstatus 14:12:00
+  assert_eq '[["2026-12-03T17:06:00Z","2026-12-03T17:12:00Z","focus-lost"]]' \
+    "$(state_q '[.activity.uncertain[] | [.start, .end, .reason]]')" "a pause and resume between reads do not reconstruct a duration"
+  assert_eq 360 "$(state_q '.activity.closed[0] | (.end | fromdate) - (.start | fromdate)')" "only the proven 360 seconds remain"
+  focus_down
+  FOCUS_DIR=""
+}
+
+test_a16_closed_app_keeps_the_tab_usable_and_the_saved_state_intact() {
+  focus_build || return 0
+  reset_sim
+  write_config false
+  focus_up closed
+  focus clock "$(tstamp 14:00:00)"; focus configure; focus cmd start
+  focus_down
+  local identity
+  identity=$(focus_identity)
+  fsig 14:00:00; fsig 14:05:00
+  fstatus 14:06:00
+  assert_in "$OUT" "focusbreaks: unavailable (app closed)" "the closed app is reported"
+  assert_eq '"2026-12-03T17:00:00Z"' "$(state_q .activity.interval.start)" "the tab still opens an interval"
+  assert_eq "$identity" "$(focus_identity)" "the saved recovery file is untouched"
+  FOCUS_DIR=""
+}
+
+test_a16_manual_timer_and_onsite_visit_keep_their_times() {
+  focus_build || return 0
+  local kind before
+  for kind in manual onsite; do
+    reset_sim
+    write_config false
+    write_state "$(jq -nc --arg k "$kind" '{external: {kind: $k, since: "2026-12-03T16:00:00Z"},
+      activity: {closed: [{project_id: 21, start: "2026-12-03T16:00:00Z", end: "2026-12-03T16:10:00Z", reason: "pause"}]}}')"
+    before=$(state_q '[.external, .activity.closed]')
+    focus_up "ext-$kind"
+    focus clock "$(tstamp 14:00:00)"; focus configure; focus cmd start
+    fstatus 14:00:00; fsig 14:01:00
+    focus clock "$(tstamp 14:02:00)"; focus cmd pause; fstatus 14:02:00; fsig 14:02:30
+    focus clock "$(tstamp 14:03:00)"; focus cmd resume; fstatus 14:03:00; fsig 14:04:00
+    focus due; fstatus "$(printf '%s' "$FOCUS_REPLY" | cut -d' ' -f3)"
+    focus cmd snooze; fstatus 14:30:00
+    focus cmd skip; fstatus 14:31:00
+    assert_eq "$before" "$(state_q '[.external, .activity.closed]')" "$kind: the original times survive"
+    no_interval || fail "$kind: automatic activity opened an interval"
+    assert_eq null "$(state_q '.activity.uncertain // null')" "$kind: FocusBreaks transitions had no effect"
+    assert_in "$OUT" "external: $kind" "$kind: status says automatic activity is suspended"
+    focus_down
+    FOCUS_DIR=""
+  done
+}
+
+# ---------------------------------------------------------------- hook installation
+
+test_setup_hooks_previews_then_merges_idempotently() {
+  local cl="$TEST_HOME/.claude/settings.json" cx="$TEST_HOME/.codex/hooks.json" before_cl before_cx requests entry
+  reset_sim
+  mkdir -p "$TEST_HOME/.claude" "$TEST_HOME/.codex"
+  rm -f "$TEST_HOME"/.claude/settings.json.track-backup-* "$TEST_HOME"/.codex/hooks.json.track-backup-*
+  printf '{\n  "model": "m",\n  "hooks": {\n    "Stop": [{"hooks": [{"type": "command", "command": "keep-stop"}]}],\n    "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "keep-mine"}]}]\n  },\n  "theme": "dark"\n}\n' >"$cl"
+  printf '{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"keep-start"}]}]}}\n' >"$cx"
+  before_cl=$(shasum <"$cl")
+  before_cx=$(shasum <"$cx")
+  cp "$cl" "$TEST_ROOT_REAL/cl.orig"
+  requests=$(request_count)
+
+  run_in "$TEST_HOME" setup --hooks
+  assert_eq 0 "$RC" "preview exit"
+  assert_in "$OUT" "would add" "the preview says what it would add"
+  assert_in "$OUT" "UserPromptSubmit" "the preview names the event"
+  assert_eq "$before_cl" "$(shasum <"$cl")" "preview leaves settings.json alone"
+  assert_eq "$before_cx" "$(shasum <"$cx")" "preview leaves hooks.json alone"
+  assert_eq "$requests" "$(request_count)" "setup --hooks never calls the provider"
+
+  TRACK_NOW_T="2026-12-03T10:00:00-03:00" run_in "$TEST_HOME" setup --hooks --apply
+  assert_eq 0 "$RC" "apply exit"
+  assert_eq '["model","hooks","theme"]' "$(jq -c 'keys_unsorted' "$cl")" "key order is kept"
+  assert_eq '["Stop","UserPromptSubmit"]' "$(jq -c '.hooks | keys_unsorted' "$cl")" "event order is kept"
+  assert_eq '"keep-mine"' "$(jq -c '.hooks.UserPromptSubmit[0].hooks[0].command' "$cl")" "existing hook entries stay first"
+  assert_eq '"keep-stop"' "$(jq -c '.hooks.Stop[0].hooks[0].command' "$cl")" "unrelated events are untouched"
+  assert_eq '"keep-start"' "$(jq -c '.hooks.SessionStart[0].hooks[0].command' "$cx")" "codex entries are kept"
+  entry='"$HOME/.local/bin/track" signal --source claude --kind prompt >/dev/null 2>&1 || true'
+  assert_eq "$(jq -nc --arg c "$entry" '$c')" "$(jq -c '.hooks.UserPromptSubmit[1].hooks[0].command' "$cl")" "claude command is silent and never fails the prompt"
+  assert_eq '"command"' "$(jq -c '.hooks.UserPromptSubmit[1].hooks[0].type' "$cl")" "type"
+  assert_eq "$(jq -nc --arg c "${entry/claude/codex}" '$c')" "$(jq -c '.hooks.UserPromptSubmit[0].hooks[0].command' "$cx")" "codex command"
+  assert_eq 1 "$(ls "$TEST_HOME"/.claude/settings.json.track-backup-* | wc -l | tr -d ' ')" "one backup next to settings.json"
+  cmp -s "$cl".track-backup-* "$TEST_ROOT_REAL/cl.orig" || fail "the backup differs from the original"
+  assert_eq 1 "$(ls "$TEST_HOME"/.codex/hooks.json.track-backup-* | wc -l | tr -d ' ')" "one backup next to hooks.json"
+  assert_eq "" "$(ls -A "$TEST_HOME/.claude" | grep -v -e '^settings.json' -e '^skills$' || true)" "no temporary file is left behind"
+
+  local after_cl after_cx
+  after_cl=$(shasum <"$cl")
+  after_cx=$(shasum <"$cx")
+  TRACK_NOW_T="2026-12-03T10:05:00-03:00" run_in "$TEST_HOME" setup --hooks --apply
+  assert_eq 0 "$RC" "second apply exit"
+  assert_in "$OUT" "already present" "second apply reports nothing to do"
+  assert_eq "$after_cl" "$(shasum <"$cl")" "second apply changes nothing"
+  assert_eq "$after_cx" "$(shasum <"$cx")" "second apply changes nothing (codex)"
+  assert_eq 1 "$(ls "$TEST_HOME"/.claude/settings.json.track-backup-* | wc -l | tr -d ' ')" "and writes no new backup"
+
+  printf '{broken' >"$cl"
+  run_in "$TEST_HOME" setup --hooks --apply
+  assert_eq 1 "$RC" "invalid JSON is refused"
+  assert_eq '{broken' "$(<"$cl")" "the broken file is left as it was"
+}
+
 run_test() {
   CURRENT_TEST="$1"
   TEST_NUMBER=$((TEST_NUMBER + 1))
   [[ -z "${TEST_ONLY:-}" || "$2" == "$TEST_ONLY" ]] || return 0  # TEST_ONLY=test_function runs a single test
+  SKIP_REASON=""
   "$2"
-  printf 'ok %s - %s\n' "$TEST_NUMBER" "$CURRENT_TEST"
+  if [[ -n "$SKIP_REASON" ]]; then
+    printf 'ok %s - %s # SKIP %s\n' "$TEST_NUMBER" "$CURRENT_TEST" "$SKIP_REASON"
+  else
+    printf 'ok %s - %s\n' "$TEST_NUMBER" "$CURRENT_TEST"
+  fi
 }
 
 run_test "A01 setup previews three links by ID and preserves hooks across two runs" test_setup_validates_ids_and_preserves_hooks
@@ -1107,5 +1535,16 @@ run_test "review 7 non-finite and non-positive rates stay pending" test_f07_inva
 run_test "review 9 the mirror needs a client" test_f09_mirror_needs_a_client
 run_test "review 10 labels lose their control characters" test_f10_labels_are_stripped_of_control_characters
 run_test "review 11 the example rates are fictitious" test_f11_example_rates_are_fictitious
+run_test "A04 only a foreground human action opens one interval; no synthetic content is stored" test_a04_only_a_foreground_human_action_opens_one_interval
+run_test "A04 zsh hooks forward no command line, never block and cost nothing without the binary" test_zsh_hooks_never_forward_the_command_line_and_never_block
+run_test "A05 switching A to B closes A and opens B at the first action in B" test_a05_switch_closes_a_and_opens_b_at_the_first_action_in_b
+run_test "A05 A to B to A leaves one uncertain window" test_a05_return_to_a_is_one_uncertain_window_not_a_switch
+run_test "idle cuts at the last proven work and flags the gap" test_idle_cuts_at_the_last_proven_work_and_flags_the_gap
+run_test "A08 other tab and response end keep the interval; exit, sleep and crash end at 15:12" test_a08_other_tab_and_response_end_keep_the_interval_and_recovery_ends_at_last_work
+run_test "A16 real coordinator: pause 727 s, resume, new start, reminder, snooze and skip" test_a16_real_coordinator_pause_resume_and_uncertain_windows
+run_test "A16 a lost revision flags the window" test_a16_a_lost_revision_flags_the_window
+run_test "A16 closed app keeps the tab usable and the saved state intact" test_a16_closed_app_keeps_the_tab_usable_and_the_saved_state_intact
+run_test "A16 manual timer and on-site visit keep their times" test_a16_manual_timer_and_onsite_visit_keep_their_times
+run_test "setup --hooks previews, then merges only track's entries idempotently with a backup" test_setup_hooks_previews_then_merges_idempotently
 
 printf '1..%s\n' "$TEST_NUMBER"

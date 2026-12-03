@@ -11,12 +11,23 @@ Run the `track` CLI (installed at `~/.local/bin/track`); never call the Toggl AP
 |---|---|
 | `track status` | Client, project, how the path was resolved, mode, and the running remote timer. |
 | `track setup` | Read-only preview that validates workspace, client and project IDs against Toggl. Edits no settings or hooks. |
+| `track setup --hooks` [`--apply`] | Previews, then merges only track's own `UserPromptSubmit` entries into the machine-local `~/.claude/settings.json` and `~/.codex/hooks.json` (existing entries and key order kept, timestamped backup first, atomic write, a second apply changes nothing). Never calls the provider. Run `--apply` only when the user asks. |
+| `track signal --source <zsh/claude/codex> --kind <kind>` | Hook entry point, not for manual use: records one local activity signal and returns. Never touches the network. |
 | `track start [--project <name>]` | Starts a live entry. A repeat keeps a single entry. |
 | `track pause` / `track resume` | Pause stops the entry and records a local pause. Resume starts a new entry only when no timer is running. |
 | `track switch --project <name>` | Stops the timer started by `track`, then starts the other project. |
 | `track stop` | Stops the timer started by `track`. |
 | `track add --project <name> --start <ISO> --stop <ISO>` | Creates a closed entry with exactly those times; both need a UTC offset. |
 | `track report <espelho/interno/bladecp> <period> [--client X] [--project Y]` | Read-only report from the user's own Track entries, clipped to the period in the map's timezone. Period: `--day D`, `--week D`, `--month YYYY-MM` or `--from D --to D`. `espelho` is client-facing, requires `--client`, and never shows rates or money; `interno` adds the map's rates and fees in BRL; `bladecp` shows time by day and project only. Exit 2 means the query was incomplete. |
+
+Activity (local preview, nothing is published):
+
+- Only a command submitted at an interactive Zsh prompt or a prompt submitted to the agent, in the selected tab and a mapped project, opens or extends an interval. Opening a tab, `cd`, focus alone, process exit, autonomous tools and the end of a response record nothing that yields hours.
+- A first action in another project is a possible switch; it settles when the block ends (pause, stop, exit, idle). A to B to A leaves one uncertain window. Ten minutes (`idle_seconds` in the map) without proven work close the interval at the last proven work; the gap to the next action is recorded as uncertain, never counted.
+- When the origin is uncertain (selected tab unknown, ambiguous, or not the signal's tab) the action is only a candidate with zero confirmed hours, and `track status` says so.
+- A FocusBreaks pause closes the interval at the last proven work; a reminder, a break or a missed revision records an uncertain window once. Entering focus, resuming and skipping yield zero hours; the next human action decides. The coordinator's recovery file is only read; its socket is never queried. With the app closed the tabs still work.
+- A manual timer or an on-site visit (`external` in the local state) suspends all of this.
+- `track status` shows the preview (`open`, `pending switch`, `closed`, `uncertain`, `candidates`, `focusbreaks`). Signals never store a command line, prompt, window title, URL or repository name.
 
 Rules:
 
