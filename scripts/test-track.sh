@@ -3,6 +3,8 @@
 # Toggl and records every request; a fake `security` plays the Keychain. Git and
 # the filesystem are real, under one disposable root. Nothing here touches the
 # real Keychain, the real ~/.config, or api.track.toggl.com.
+# shellcheck disable=SC2030,SC2031,SC2012
+# (the concurrency test runs two commands in subshells with their own OUT and ERR)
 set -Eeuo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
@@ -32,17 +34,18 @@ readonly TOKEN_FILE="$TEST_ROOT_REAL/token"
 readonly TOKEN='tok_SECRET_9f3a7c21'
 readonly CONFIG_FILE="$TEST_HOME/.config/track/config.json"
 readonly STATE_FILE="$TEST_HOME/.agents/state/track/state.json"
-SERVER_PID=""
+SERVER_PIDS=()
 
 mkdir -p -- "$TEST_HOME/.config/track" "$STUBS" "$TEST_HOME/projects"
 printf '%s\n' "$TOKEN" >"$TOKEN_FILE"
 : >"$SECURITY_LOG"
 
 cleanup() {
-  if [[ -n "$SERVER_PID" ]]; then
-    kill "$SERVER_PID" 2>/dev/null || true
-    wait "$SERVER_PID" 2>/dev/null || true
-  fi
+  local pid
+  for pid in ${SERVER_PIDS[@]+"${SERVER_PIDS[@]}"}; do
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+  done
   if [[ "$TEST_ROOT" != /tmp/dotfiles-track.* ]]; then
     printf 'test-track: refusing unsafe cleanup path: %s\n' "$TEST_ROOT" >&2
     return
@@ -88,7 +91,7 @@ ln -s "$TRACK_SOURCE" "$STUBS/track"
 
 # Simulated Toggl v9: records every request, never logs the control endpoints.
 cat >"$TEST_ROOT_REAL/server.py" <<'EOF'
-import base64, json, os, sys, time
+import base64, json, os, time
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import urlparse, parse_qs
@@ -106,30 +109,50 @@ PROJECTS = [dict(id=21, name="Superlógica", client_id=11, active=True),
             dict(id=27, name="Twin", client_id=12, active=True),
             dict(id=28, name="Twin", client_id=12, active=True),
             dict(id=29, name="Old", client_id=15, active=True)]
-entries, delay, nxt = [], [0.0], [1]
+FMT = "%Y-%m-%dT%H:%M:%SZ"
+entries, nxt = [], [1]
+st = {}
+
+def reset():
+    st.update(delay=0.0, clock=None, drop=False, failpost=False, force=None, garbage=False, projloop=0)
+reset()
 
 def now():
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return st["clock"] or datetime.now(timezone.utc).strftime(FMT)
+
+def secs(a, b):
+    return int((datetime.strptime(a, FMT) - datetime.strptime(b, FMT)).total_seconds())
 
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
-    def reply(self, code, body):
-        data = json.dumps(body).encode()
+    def reply(self, code, body, headers=None, raw=None):
+        data = raw if raw is not None else json.dumps(body).encode()
         self.send_response(code); self.send_header("Content-Type", "application/json")
+        for k, v in (headers or {}).items(): self.send_header(k, v)
         self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
     def body(self):
         n = int(self.headers.get("Content-Length") or 0)
         return json.loads(self.rfile.read(n)) if n else None
+    def control(self, path, q, body):
+        if path == "/__reset": entries.clear(); reset()
+        elif path == "/__delay": st["delay"] = float(q["s"][0])
+        elif path == "/__clock": st["clock"] = q.get("t", [None])[0]
+        elif path == "/__drop": st["drop"] = True
+        elif path == "/__failpost": st["failpost"] = True
+        elif path == "/__garbage": st["garbage"] = q["on"][0] == "1"
+        elif path == "/__projloop": st["projloop"] = 1 if q["on"][0] == "1" else 0
+        elif path == "/__force":
+            st["force"] = None if q["code"][0] == "0" else (int(q["code"][0]), q.get("loc", [None])[0])
+        elif path == "/__manual":
+            e = dict(workspace_id=WID, project_id=body["project_id"], start=body.get("start") or now(),
+                     stop=None, duration=-1, created_with="mobile", tags=[])
+            if not body.get("noid"): e["id"] = nxt[0]; nxt[0] += 1
+            entries.append(e)
+        elif path == "/__entries": return self.reply(200, entries)
+        self.reply(200, {})
     def handle_any(self, method):
         u = urlparse(self.path); q = parse_qs(u.query); body = self.body()
-        if u.path.startswith("/__"):
-            if u.path == "/__delay": delay[0] = float(q["s"][0])
-            if u.path == "/__reset": entries.clear()
-            if u.path == "/__manual":
-                entries.append(dict(id=nxt[0], workspace_id=WID, project_id=body["project_id"], start=now(),
-                                    stop=None, duration=-1, created_with="mobile", tags=[]))
-                nxt[0] += 1
-            return self.reply(200, {})
+        if u.path.startswith("/__"): return self.control(u.path, q, body)
         with open(LOG, "a") as fh:
             fh.write(json.dumps(dict(method=method, path=self.path, body=body)) + "\n")
         want = "Basic " + base64.b64encode((TOKEN + ":api_token").encode()).decode()
@@ -137,18 +160,33 @@ class H(BaseHTTPRequestHandler):
         p = u.path.removeprefix("/api/v9")
         if p == "/me/workspaces": return self.reply(200, [dict(id=WID, name="W")])
         if p == f"/workspaces/{WID}/clients": return self.reply(200, CLIENTS)
-        if p == f"/workspaces/{WID}/projects": return self.reply(200, PROJECTS)
+        if p == f"/workspaces/{WID}/projects":
+            if st["projloop"]:
+                st["projloop"] += 1
+                if st["projloop"] > 30: return self.reply(404, "no")
+                return self.reply(200, [dict(id=i, name="P%d" % i, client_id=12, active=True) for i in range(1000, 1200)])
+            return self.reply(200, PROJECTS)
         if p == "/me/time_entries/current":
-            time.sleep(delay[0])
+            time.sleep(st["delay"])
+            if st["force"]:
+                code, loc = st["force"]
+                hdr = {"X-Toggl-Quota-Resets-In": "60"}
+                if loc: hdr["Location"] = loc
+                return self.reply(code, "x", hdr)
+            if st["garbage"]: return self.reply(200, None, raw=b"<html>not json")
             return self.reply(200, next((e for e in entries if e["stop"] is None), None))
         if p == "/me/time_entries" and method == "GET": return self.reply(200, entries)
         if p == f"/workspaces/{WID}/time_entries" and method == "POST":
+            if st["failpost"]: st["failpost"] = False; return self.reply(500, "no")
             e = dict(body, id=nxt[0]); nxt[0] += 1
-            e["stop"] = body.get("stop"); entries.append(e); return self.reply(200, e)
+            e["stop"] = body.get("stop"); entries.append(e)
+            if st["drop"]: st["drop"] = False; return  # recorded, but the response is lost
+            return self.reply(200, e)
         if p.endswith("/stop") and method == "PATCH":
             eid = int(p.split("/")[-2])
             for e in entries:
-                if e["id"] == eid: e["stop"] = now(); e["duration"] = 1; return self.reply(200, e)
+                if e["id"] == eid:
+                    e["stop"] = now(); e["duration"] = secs(e["stop"], e["start"]); return self.reply(200, e)
         self.reply(404, "no")
     def do_GET(self): self.handle_any("GET")
     def do_POST(self): self.handle_any("POST")
@@ -159,12 +197,16 @@ open(PORTFILE, "w").write(str(srv.server_port))
 srv.serve_forever()
 EOF
 
-SIM_TOKEN="$TOKEN" SIM_LOG="$REQUEST_LOG" SIM_PORT="$TEST_ROOT_REAL/port" \
-  python3 "$TEST_ROOT_REAL/server.py" &
-SERVER_PID=$!
-for _ in $(seq 100); do [[ -s "$TEST_ROOT_REAL/port" ]] && break; sleep 0.1; done
-[[ -s "$TEST_ROOT_REAL/port" ]] || { printf 'test-track: simulator did not start\n' >&2; exit 1; }
-SIM_URL="http://127.0.0.1:$(<"$TEST_ROOT_REAL/port")"
+# start_sim LOG_FILE PORT_FILE: starts a simulator and leaves its URL in SIM_STARTED_URL.
+start_sim() {
+  SIM_TOKEN="$TOKEN" SIM_LOG="$1" SIM_PORT="$2" python3 "$TEST_ROOT_REAL/server.py" &
+  SERVER_PIDS+=("$!")
+  for _ in $(seq 100); do [[ -s "$2" ]] && break; sleep 0.1; done
+  [[ -s "$2" ]] || { printf 'test-track: simulator did not start\n' >&2; exit 1; }
+  SIM_STARTED_URL="http://127.0.0.1:$(<"$2")"
+}
+start_sim "$REQUEST_LOG" "$TEST_ROOT_REAL/port"
+SIM_URL="$SIM_STARTED_URL"
 readonly SIM_URL
 sim() { curl -fsS -X POST "$SIM_URL/$1" ${2:+-d "$2"} >/dev/null; }
 
@@ -206,6 +248,16 @@ create_repository() {
 }
 
 mutations() { jq -s '[.[] | select(.method != "GET")] | length' "$REQUEST_LOG"; }
+sim_entries() { curl -fsS "$SIM_URL/__entries"; }
+count_req() { jq -s --arg m "$1" '[.[] | select(.method == $m)] | length' "$REQUEST_LOG"; }
+running_count() { sim_entries | jq '[.[] | select(.stop == null)] | length'; }
+write_state() { mkdir -p -- "$(dirname -- "$STATE_FILE")"; printf '%s\n' "$1" >"$STATE_FILE"; }
+iso_add() {
+  python3 -c 'import sys
+from datetime import datetime, timedelta, timezone
+t = datetime.strptime(sys.argv[1], "%Y-%m-%dT%H:%M:%SZ") if sys.argv[1] != "now" else datetime.now(timezone.utc)
+print((t + timedelta(seconds=int(sys.argv[2]))).strftime("%Y-%m-%dT%H:%M:%SZ"))' "$1" "$2"
+}
 reset_sim() { sim __reset; : >"$REQUEST_LOG"; rm -f "$STATE_FILE"; }
 
 # write_manifest ROOT repo_path...
@@ -365,46 +417,62 @@ test_writing_lifecycle_is_idempotent() {
   reset_sim
   write_config true
   run_in "$P/padoque" start; assert_eq 0 "$RC" "start"
-  run_in "$P/padoque" start; assert_in "$OUT" "already running" "repeat start"
-  assert_eq 1 "$(jq -s '[.[] | select(.method == "POST")] | length' "$REQUEST_LOG")" "single POST after repeated start"
+  run_in "$P/padoque" start; assert_eq 0 "$RC" "repeat start"
+  assert_eq 1 "$(count_req POST)" "single POST after repeated start"
+  assert_eq 1 "$(sim_entries | jq length)" "single entry after repeated start"
   jq -s -e '[.[] | select(.method == "POST")][0].body | .duration == -1 and .project_id == 22 and .created_with == "dotfiles-track"' \
     "$REQUEST_LOG" >/dev/null || fail "start must create a live entry"
   status_in "$P/padoque"; assert_in "$OUT" "mode: writing" "writing mode"; assert_in "$OUT" "started by track" "owned timer"
 
-  run_in "$P/padoque" pause; assert_in "$OUT" "paused" "pause"
-  run_in "$P/padoque" pause; assert_in "$OUT" "already paused" "repeat pause"
-  assert_eq 1 "$(jq -s '[.[] | select(.method == "PATCH")] | length' "$REQUEST_LOG")" "single stop for a repeated pause"
+  local started stopped_at
+  started=$(sim_entries | jq -r '.[0].start')
+  stopped_at=$(iso_add "$started" 600)
+  sim "__clock?t=$stopped_at"
+  run_in "$P/padoque" pause; assert_eq 0 "$RC" "pause"
+  run_in "$P/padoque" pause; assert_eq 0 "$RC" "repeat pause"
+  sim "__clock?t="
+  assert_eq 1 "$(count_req PATCH)" "single stop for a repeated pause"
+  assert_eq "$stopped_at" "$(sim_entries | jq -r '.[0].stop')" "pause keeps the stop time"
+  assert_eq 600 "$(sim_entries | jq -r '.[0].duration')" "pause protects the period"
   status_in "$P/padoque"; assert_in "$OUT" "manual pause: recorded" "pause is recorded locally"
 
   sim __manual '{"project_id":23}'
   run_in "$P/padoque" resume; assert_eq 1 "$RC" "resume refuses with a manual timer"
-  assert_in "$ERR" "leaves it alone" "resume respects a running manual timer"
   run_in "$P/padoque" stop; assert_eq 1 "$RC" "stop refuses a foreign timer"
   run_in "$P/padoque" switch --project "Superlógica"; assert_eq 1 "$RC" "switch refuses a foreign timer"
-  assert_eq 1 "$(jq -s '[.[] | select(.method == "PATCH")] | length' "$REQUEST_LOG")" "foreign timer never stopped"
+  assert_eq 1 "$(count_req PATCH)" "foreign timer never stopped"
+  assert_eq 1 "$(count_req POST)" "resume did not start beside a manual timer"
+
   reset_sim
   write_config true
   run_in "$P/padoque" start
   run_in "$P/padoque" pause
-  run_in "$P/padoque" resume; assert_in "$OUT" "started Padoque" "resume starts a new entry"
-  run_in "$P/padoque" resume; assert_in "$OUT" "already running" "repeat resume"
-  assert_eq 2 "$(jq -s '[.[] | select(.method == "POST")] | length' "$REQUEST_LOG")" "start + resume, nothing more"
-
-  run_in "$P/padoque" switch --project "Superlógica"; assert_in "$OUT" "started Opsteam / Superlógica" "switch"
-  run_in "$P/padoque" switch --project "Superlógica"; assert_in "$OUT" "already running" "repeat switch"
-  run_in "$P/padoque" stop; assert_in "$OUT" "stopped" "stop"
-  run_in "$P/padoque" stop; assert_in "$OUT" "no timer running" "repeat stop"
+  run_in "$P/padoque" resume
+  run_in "$P/padoque" resume
+  assert_eq 2 "$(count_req POST)" "start + resume, nothing more"
+  assert_eq 1 "$(running_count)" "one running entry after repeated resume"
+  assert_eq 22 "$(sim_entries | jq '[.[] | select(.stop == null)][0].project_id')" "resume continues the paused project"
+  run_in "$P/padoque" switch --project "Superlógica"
+  run_in "$P/padoque" switch --project "Superlógica"
+  assert_eq 3 "$(count_req POST)" "switch starts once"
+  assert_eq 2 "$(count_req PATCH)" "pause + switch stop once each"
+  assert_eq 21 "$(sim_entries | jq '[.[] | select(.stop == null)][0].project_id')" "switch moved to the new project"
+  assert_eq 1 "$(running_count)" "one running entry after repeated switch"
+  run_in "$P/padoque" stop
+  run_in "$P/padoque" stop
+  assert_eq 3 "$(count_req PATCH)" "stop once"
+  assert_eq 0 "$(running_count)" "nothing running after stop"
 }
 
 test_add_closed_entry_keeps_seconds() {
   reset_sim
   write_config true
-  local args=(add --project "Data Consulting" --start 2026-12-03T10:00:07-03:00 --stop 2026-12-03T10:45:52-03:00)
+  local args=(add --project "Data Consulting" --start 2026-12-01T10:00:07-03:00 --stop 2026-12-01T10:45:52-03:00)
   run_in "$P/padoque" "${args[@]}"; assert_eq 0 "$RC" "add"
   run_in "$P/padoque" "${args[@]}"; assert_in "$OUT" "already exists" "repeat add"
   assert_eq 1 "$(jq -s '[.[] | select(.method == "POST")] | length' "$REQUEST_LOG")" "single closed entry"
   jq -s -e '[.[] | select(.method == "POST")][0].body
-    | .start == "2026-12-03T13:00:07Z" and .stop == "2026-12-03T13:45:52Z" and .duration == 2745' \
+    | .start == "2026-12-01T13:00:07Z" and .stop == "2026-12-01T13:45:52Z" and .duration == 2745' \
     "$REQUEST_LOG" >/dev/null || fail "closed entry must keep exact seconds"
   run_in "$P/padoque" add --project "Data Consulting" --start 2026-12-03T10:00:00 --stop 2026-12-03T11:00:00
   assert_eq 1 "$RC" "naive time refused"
@@ -450,6 +518,200 @@ test_skill_and_example_ship_with_the_cli() {
   [[ "$(jq -r '[.. | numbers] | max' "$EXAMPLE_CONFIG")" -lt 4000000 ]] || fail "example must hold placeholder IDs only"
 }
 
+test_manifest_must_be_trustworthy() {
+  local evil="$P/opsteam/oss/evil" wide="$TEST_HOME/workspaces/wide-task"
+  create_repository "$evil"
+  jq -n --arg p "$P/opsteam/superlogica" '{workspace: "e", root: ".", repositories: [{path: $p}]}' \
+    >"$evil/.task-workspace.json"
+  status_in "$evil"
+  assert_in "$OUT" "unmapped" "relative root"
+  assert_not_in "$OUT" "Superlógica" "a manifest with root '.' must not attribute"
+  write_manifest "$evil" "$P/opsteam/superlogica"
+  status_in "$evil"
+  assert_not_in "$OUT" "Superlógica" "a manifest inside a Git work tree must not attribute"
+  mkdir -p "$wide"
+  write_manifest "$wide" "$P/opsteam/superlogica"
+  status_in "$wide"
+  assert_in "$OUT" "unmapped" "repository outside the manifest root"
+  assert_not_in "$OUT" "client:" "no client for a repository outside the root"
+}
+
+test_planted_git_file_is_not_a_worktree() {
+  local planted="$TEST_HOME/planted"
+  mkdir -p "$planted"
+  printf 'gitdir: %s\n' "$P/opsteam/superlogica/.git" >"$planted/.git"
+  status_in "$planted"
+  assert_in "$OUT" "unmapped" "planted .git file"
+  assert_not_in "$OUT" "Superlógica" "a worktree must be registered by the source checkout"
+}
+
+test_redirects_are_refused() {
+  local b_log="$TEST_ROOT_REAL/b.log"
+  write_config true
+  reset_sim
+  start_sim "$b_log" "$TEST_ROOT_REAL/b.port"
+  sim "__force?code=302&loc=$SIM_STARTED_URL/api/v9/me/time_entries/current"
+  run_in "$P/padoque" status
+  sim "__force?code=0"
+  assert_in "$OUT" "provider redirected; refused" "redirect refused"
+  [[ ! -s "$b_log" ]] || fail "the second host received a request"
+}
+
+test_keychain_names_must_be_non_empty_strings() {
+  local before filter
+  for filter in '.keychain.service = ""' '.keychain.account = ""' '.keychain.account = 5' 'del(.keychain)'; do
+    write_config true
+    jq "$filter" "$CONFIG_FILE" >"$CONFIG_FILE.new" && mv "$CONFIG_FILE.new" "$CONFIG_FILE"
+    before=$(wc -l <"$SECURITY_LOG")
+    run_in "$P/padoque" status
+    assert_in "$OUT" "credential unavailable" "$filter"
+    assert_eq "$before" "$(wc -l <"$SECURITY_LOG")" "security must not be called for $filter"
+  done
+  write_config false
+}
+
+test_owned_requires_a_present_id() {
+  reset_sim
+  write_config true
+  sim __manual '{"project_id":22,"noid":true}'
+  run_in "$P/padoque" stop; assert_eq 1 "$RC" "a timer without an id is not ours"
+  run_in "$P/padoque" start; assert_eq 1 "$RC" "start beside a foreign timer"
+  assert_eq 0 "$(mutations)" "no mutation beside a timer without an id"
+}
+
+test_concurrent_start_creates_one_entry() {
+  reset_sim
+  write_config true
+  sim "__delay?s=1"
+  (OUT="$TEST_ROOT_REAL/o1" ERR="$TEST_ROOT_REAL/e1"; run_in "$P/padoque" start) &
+  local first=$!
+  (OUT="$TEST_ROOT_REAL/o2" ERR="$TEST_ROOT_REAL/e2"; run_in "$P/padoque" start) &
+  local second=$!
+  wait "$first" "$second"
+  sim "__delay?s=0"
+  assert_eq 1 "$(count_req POST)" "one POST for two concurrent starts"
+  assert_eq 1 "$(sim_entries | jq length)" "one entry for two concurrent starts"
+}
+
+test_state_is_never_guessed_and_is_written_privately() {
+  reset_sim
+  write_config true
+  write_state '{broken'
+  run_in "$P/padoque" start
+  assert_eq 1 "$RC" "corrupt state"
+  assert_in "$ERR" "state.json" "message names the file"
+  assert_eq 0 "$(count_req POST)" "nothing mutated with a corrupt state"
+  assert_eq '{broken' "$(<"$STATE_FILE")" "corrupt state left untouched"
+  rm -f -- "$STATE_FILE"
+  run_in "$P/padoque" start; assert_eq 0 "$RC" "start with no state"
+  assert_eq 600 "$(python3 -c 'import os, sys; print(format(os.stat(sys.argv[1]).st_mode & 0o777, "o"))' "$STATE_FILE")" "state mode"
+  assert_eq "lock state.json" "$(ls -A "$(dirname -- "$STATE_FILE")" | tr '\n' ' ' | sed 's/ $//')" "no temp files left behind"
+}
+
+test_lost_response_is_reconciled() {
+  reset_sim
+  write_config true
+  sim __drop
+  run_in "$P/padoque" start; assert_eq 1 "$RC" "lost response is an error"
+  assert_in "$ERR" "next track command" "message explains reconciliation"
+  assert_eq 1 "$(sim_entries | jq length)" "the simulator recorded the entry"
+  run_in "$P/padoque" start; assert_eq 0 "$RC" "repeat start adopts the recorded entry"
+  assert_eq 1 "$(count_req POST)" "no second POST"
+  assert_eq 1 "$(sim_entries | jq length)" "single entry"
+  run_in "$P/padoque" stop; assert_eq 0 "$RC" "stop"
+  assert_eq 1 "$(count_req PATCH)" "adopted entry stopped"
+  assert_eq 0 "$(running_count)" "nothing running"
+
+  reset_sim
+  sim __drop
+  run_in "$P/padoque" start
+  run_in "$P/padoque" stop; assert_eq 0 "$RC" "stop right after a lost response"
+  assert_eq 1 "$(count_req PATCH)" "stopped the adopted entry"
+  assert_eq 0 "$(running_count)" "nothing running"
+
+  reset_sim
+  write_state '{"pending":{"project_id":22,"start":"2026-12-01T10:00:00Z","workspace_id":1000}}'
+  sim __manual '{"project_id":22}'
+  run_in "$P/padoque" stop; assert_eq 1 "$RC" "a look-alike manual timer is never adopted"
+  assert_eq 0 "$(count_req PATCH)" "manual timer untouched"
+  assert_eq null "$(jq '.pending' "$STATE_FILE")" "stale pending record cleared"
+}
+
+test_switch_partial_failure_is_recorded() {
+  reset_sim
+  write_config true
+  run_in "$P/padoque" start
+  sim __failpost
+  run_in "$P/padoque" switch --project "Superlógica"; assert_eq 1 "$RC" "switch fails"
+  assert_in "$ERR" "old timer was stopped" "says the old timer was stopped"
+  assert_in "$ERR" "new one was not started" "says the new timer was not started"
+  assert_eq 1 "$(count_req PATCH)" "old timer stopped"
+  assert_eq 0 "$(running_count)" "nothing running"
+  assert_eq 22 "$(jq '.manual_pause.project_id' "$STATE_FILE")" "pause recorded for the old project"
+  run_in "$P/padoque" resume; assert_eq 0 "$RC" "resume recovers"
+  assert_eq 22 "$(sim_entries | jq '[.[] | select(.stop == null)][0].project_id')" "old project resumed"
+}
+
+test_provider_responses_are_classified() {
+  reset_sim
+  write_config true
+  sim "__garbage?on=1"
+  run_in "$P/padoque" start; assert_eq 1 "$RC" "non-JSON body"
+  assert_in "$ERR" "uncertain result; check track status" "non-JSON message"
+  assert_not_in "$ERR" "Traceback" "no traceback"
+  assert_eq 0 "$(count_req POST)" "nothing sent after an unreadable read"
+  sim "__garbage?on=0"
+  sim "__force?code=402"
+  run_in "$P/padoque" status
+  assert_in "$OUT" "quota exhausted" "402"
+  assert_in "$OUT" "60" "402 reports the reset"
+  sim "__force?code=429"
+  run_in "$P/padoque" status
+  assert_in "$OUT" "rate limit" "429"
+  assert_not_in "$OUT" "quota exhausted" "429 is not a quota message"
+  sim "__force?code=0"
+  sim __manual "{\"project_id\":22,\"start\":\"$(iso_add now 3600)\"}"
+  run_in "$P/padoque" status
+  assert_in "$OUT" "timer: running 00:00:00" "elapsed time clamps at zero"
+}
+
+test_project_pagination_stops_on_a_repeated_page() {
+  reset_sim
+  write_config false
+  sim "__projloop?on=1"
+  run_in "$P/padoque" setup
+  sim "__projloop?on=0"
+  assert_eq 2 "$(jq -s '[.[] | select(.path | test("/projects"))] | length' "$REQUEST_LOG")" "second page adds nothing, so stop"
+}
+
+test_add_refuses_empty_and_future_periods() {
+  reset_sim
+  write_config true
+  run_in "$P/padoque" add --start 2026-12-01T11:00:00-03:00 --stop 2026-12-01T11:00:00-03:00
+  assert_eq 1 "$RC" "stop equal to start"
+  run_in "$P/padoque" add --start 2026-12-01T11:00:00-03:00 --stop 2026-12-01T10:00:00-03:00
+  assert_eq 1 "$RC" "stop before start"
+  run_in "$P/padoque" add --start 2026-12-01T11:00:00-03:00 --stop "$(iso_add now 3600)"
+  assert_eq 1 "$RC" "stop in the future"
+  assert_eq 0 "$(mutations)" "nothing created"
+}
+
+test_status_shows_the_age_of_a_manual_pause() {
+  reset_sim
+  write_config true
+  write_state "{\"manual_pause\":{\"project_id\":22,\"paused_at\":\"$(iso_add now -3600)\"}}"
+  status_in "$P/padoque"
+  assert_in "$OUT" "manual pause: recorded 01:00:" "pause age"
+  assert_in "$OUT" "ago" "pause age wording"
+}
+
+test_package_holds_only_the_script() {
+  python3 -c 'import py_compile, sys; py_compile.compile(sys.argv[1], cfile=sys.argv[2], doraise=True)' \
+    "$TRACK_SOURCE" "$TEST_ROOT_REAL/track.pyc" || fail "track does not compile"
+  assert_eq track "$(ls -A "$SOURCE_REPO/track/.local/bin")" "no bytecode inside the package"
+}
+
+
 run_test() {
   CURRENT_TEST="$1"
   TEST_NUMBER=$((TEST_NUMBER + 1))
@@ -468,5 +730,19 @@ run_test "A11 start, pause, resume, switch and stop are idempotent and respect m
 run_test "A11 closed entry keeps the exact seconds and a repeat leaves one entry" test_add_closed_entry_keeps_seconds
 run_test "failures are reported; the token stays out of output, state and arguments" test_failures_are_reported_and_token_never_leaks
 run_test "skill and example map ship with the CLI" test_skill_and_example_ship_with_the_cli
+run_test "fix 1 manifest must be absolute, outside Git, and hold only repositories under its root" test_manifest_must_be_trustworthy
+run_test "fix 2 a planted .git file is not a registered worktree" test_planted_git_file_is_not_a_worktree
+run_test "fix 3 redirects are refused and the second host sees nothing" test_redirects_are_refused
+run_test "fix 4 keychain names must be non-empty strings" test_keychain_names_must_be_non_empty_strings
+run_test "fix 5 ownership needs a present id" test_owned_requires_a_present_id
+run_test "fix 6 concurrent starts create one entry" test_concurrent_start_creates_one_entry
+run_test "fix 7 corrupt state fails closed and state is written privately" test_state_is_never_guessed_and_is_written_privately
+run_test "fix 8 a lost POST response is reconciled without duplicates" test_lost_response_is_reconciled
+run_test "fix 9 a switch whose start fails records the pause" test_switch_partial_failure_is_recorded
+run_test "fixes 10-12 unreadable, 402, 429 and future-start responses" test_provider_responses_are_classified
+run_test "fix 13 pagination stops on a repeated page" test_project_pagination_stops_on_a_repeated_page
+run_test "fix 14 add refuses empty and future periods" test_add_refuses_empty_and_future_periods
+run_test "fix 15 status shows the age of a manual pause" test_status_shows_the_age_of_a_manual_pause
+run_test "fix 16 the package holds only the script" test_package_holds_only_the_script
 
 printf '1..%s\n' "$TEST_NUMBER"

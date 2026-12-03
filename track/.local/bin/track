@@ -10,10 +10,13 @@ only and is never printed, exported, logged or stored.
 """
 import argparse
 import base64
+import contextlib
+import fcntl
 import json
 import os
 import subprocess
 import sys
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -23,6 +26,7 @@ DEFAULT_BASE = "https://api.track.toggl.com/api/v9"
 LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 CREATED_WITH = "dotfiles-track"
 MANIFEST = ".task-workspace.json"
+MUTATING = {"start", "stop", "pause", "resume", "switch", "add"}
 
 
 class Fail(Exception):
@@ -57,18 +61,44 @@ def load_config():
 def load_state():
     try:
         with open(state_path()) as fh:
-            return json.load(fh)
-    except (OSError, ValueError):
+            state = json.load(fh)
+    except FileNotFoundError:
         return {}
+    except (OSError, ValueError):
+        state = None
+    if not isinstance(state, dict):
+        raise Fail("state file %s is unreadable or corrupt; nothing was changed (fix or remove it)" % state_path())
+    return state
 
 
 def save_state(state):
     path = state_path()
-    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w") as fh:
-        json.dump(state, fh, sort_keys=True)
-    os.replace(tmp, path)
+    directory = os.path.dirname(path)
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".state-")  # mode 0600
+    try:
+        with os.fdopen(fd, "w") as fh:
+            json.dump(state, fh, sort_keys=True)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+@contextlib.contextmanager
+def state_lock():
+    """One mutating command at a time per user, held for the whole command."""
+    directory = os.path.dirname(state_path())
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    fd = os.open(os.path.join(directory, "lock"), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
 
 
 # ---------------------------------------------------------------- mapping
@@ -100,18 +130,24 @@ def match_root(cfg, path):
     return (entry, "mapped") if entry.get("project_id") else (entry, "explicit")
 
 
-def git_source(path):
-    """Source checkout of a worktree, through the Git common dir."""
+def git(path, *args):
     try:
-        out = subprocess.run(
-            ["git", "-C", path, "rev-parse", "--path-format=absolute", "--git-common-dir"],
-            capture_output=True, text=True, timeout=10)
+        out = subprocess.run(["git", "-C", path, *args], capture_output=True, text=True, timeout=10)
     except (OSError, subprocess.SubprocessError):
         return None
-    common = out.stdout.strip()
-    if out.returncode != 0 or not common or os.path.basename(common) != ".git":
+    return out.stdout.strip() if out.returncode == 0 else None
+
+
+def git_source(path):
+    """Source checkout of a worktree, only when that checkout registers the worktree."""
+    common = git(path, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    top = git(path, "rev-parse", "--show-toplevel")
+    if not common or not top or os.path.basename(common) != ".git":
         return None
-    return os.path.dirname(real(common))
+    source = os.path.dirname(real(common))
+    listing = git(source, "worktree", "list", "--porcelain") or ""
+    registered = {real(line[9:]) for line in listing.splitlines() if line.startswith("worktree ")}
+    return source if real(top) in registered else None
 
 
 def resolve_repo(cfg, path):
@@ -137,6 +173,22 @@ def find_manifest(path):
         cur = os.path.dirname(cur)
 
 
+def task_repositories(root, manifest):
+    """The manifest's repositories, or None when the manifest cannot be trusted."""
+    try:
+        with open(manifest) as fh:
+            data = json.load(fh)
+        declared = data["root"]
+        if not isinstance(declared, str) or not os.path.isabs(declared) or real(declared) != root:
+            return None
+        if git(root, "rev-parse", "--is-inside-work-tree") == "true":
+            return None
+        repos = [real(r["path"]) for r in data["repositories"]]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return repos if all(under(r, root) for r in repos) else None
+
+
 def resolve(cfg, path):
     """Returns (entry or None, how, reason)."""
     path = real(path)
@@ -145,13 +197,8 @@ def resolve(cfg, path):
         return entry, how, ""
     root, manifest = find_manifest(path)
     if manifest:
-        try:
-            with open(manifest) as fh:
-                data = json.load(fh)
-            if real(data["root"]) != root:
-                raise ValueError
-            repos = [real(r["path"]) for r in data["repositories"]]
-        except (OSError, ValueError, KeyError, TypeError):
+        repos = task_repositories(root, manifest)
+        if repos is None:
             return None, None, "task manifest is inconsistent"
         found = {}
         for repo in repos:
@@ -198,9 +245,11 @@ def base_url():
 
 def read_token(cfg):
     kc = cfg.get("keychain") or {}
+    if not all(isinstance(kc.get(k), str) and kc[k] for k in ("service", "account")):
+        raise Fail("credential unavailable (the map needs a keychain service and account)")
     try:
         out = subprocess.run(
-            ["security", "find-generic-password", "-s", kc.get("service", ""), "-a", kc.get("account", ""), "-w"],
+            ["security", "find-generic-password", "-s", kc["service"], "-a", kc["account"], "-w"],
             capture_output=True, text=True, timeout=15)
     except (OSError, subprocess.SubprocessError):
         raise Fail("credential unavailable")
@@ -210,6 +259,11 @@ def read_token(cfg):
     return token
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None  # the credential never travels to a second host
+
+
 class Provider:
     def __init__(self, cfg):
         self.base = base_url()
@@ -217,7 +271,7 @@ class Provider:
         self._auth = None
         # Loopback (tests) never goes through an environment proxy.
         no_proxy = urllib.parse.urlparse(self.base).hostname in LOOPBACK
-        self.opener = urllib.request.build_opener(*([urllib.request.ProxyHandler({})] if no_proxy else []))
+        self.opener = urllib.request.build_opener(NoRedirect, *([urllib.request.ProxyHandler({})] if no_proxy else []))
 
     def call(self, method, path, body=None):
         if self._auth is None:
@@ -233,22 +287,32 @@ class Provider:
         except urllib.error.HTTPError as err:
             if err.code in (401, 403):
                 raise Fail("credential rejected by the provider")
-            if err.code in (402, 429):
-                raise Fail("provider quota or rate limit reached; retry later")
+            if 300 <= err.code < 400:
+                raise Fail("provider redirected; refused")
+            if err.code == 402:
+                reset = err.headers.get("X-Toggl-Quota-Resets-In")
+                raise Fail("provider quota exhausted" + ("; resets in %ss" % reset if reset else ""))
+            if err.code == 429:
+                raise Fail("provider rate limit reached; retry shortly")
             raise Fail("provider error (HTTP %d)" % err.code)
         except (urllib.error.URLError, OSError, TimeoutError):
             raise Fail("provider unreachable")
-        return json.loads(text) if text.strip() else None
+        try:
+            return json.loads(text) if text.strip() else None
+        except ValueError:
+            raise Fail("uncertain result; check track status")
 
     def current(self):
         return self.call("GET", "/me/time_entries/current")
 
     def projects(self, wid):
-        out, page = [], 1
+        out, seen, page = [], set(), 1
         while True:
             batch = self.call("GET", "/workspaces/%s/projects?active=both&per_page=200&page=%d" % (wid, page)) or []
-            out += batch
-            if len(batch) < 200:
+            fresh = [p for p in batch if p["id"] not in seen]
+            seen.update(p["id"] for p in fresh)
+            out += fresh
+            if len(batch) < 200 or not fresh:
                 return out
             page += 1
 
@@ -274,7 +338,7 @@ def parse_time(text):
 
 
 def elapsed(start):
-    secs = int((now() - parse_time(start)).total_seconds())
+    secs = max(0, int((now() - parse_time(start)).total_seconds()))
     return "%02d:%02d:%02d" % (secs // 3600, secs % 3600 // 60, secs % 60)
 
 
@@ -300,7 +364,8 @@ def send(cfg, prov, method, path, body=None):
 
 
 def owned(state, cur):
-    return bool(cur) and (state.get("cli_timer") or {}).get("id") == cur.get("id")
+    mine = (state.get("cli_timer") or {}).get("id")
+    return bool(cur) and mine is not None and mine == cur.get("id")
 
 
 def stop_owned(cfg, prov, cur):
@@ -308,13 +373,35 @@ def stop_owned(cfg, prov, cur):
 
 
 def begin(cfg, prov, state, entry):
-    body = new_entry(cfg, entry, start=utc(now()), duration=-1)
-    made = send(cfg, prov, "POST", "/workspaces/%s/time_entries" % cfg["workspace_id"], body)
+    start = utc(now())
+    body = new_entry(cfg, entry, start=start, duration=-1)
+    if writing(cfg):
+        # Written before the POST: if the response is lost, the next command can recognise the entry.
+        state["pending"] = {"project_id": entry["project_id"], "start": start}
+        save_state(state)
+    try:
+        made = send(cfg, prov, "POST", "/workspaces/%s/time_entries" % cfg["workspace_id"], body)
+    except Fail as err:
+        raise Fail("%s; the start may or may not have been recorded and the next track command will reconcile it" % err)
     if made:
         state["cli_timer"] = {"id": made["id"], "project_id": entry["project_id"]}
+        state.pop("pending", None)
         state.pop("manual_pause", None)
         save_state(state)
         print("started %s / %s" % (entry["client"], entry["project"]))
+
+
+def current_timer(prov, state):
+    """The remote timer, after settling a pending start: adopt only the entry we sent, else forget it."""
+    cur = prov.current()
+    pending = state.pop("pending", None)
+    if pending is None:
+        return cur
+    if (cur and cur.get("created_with") == CREATED_WITH and cur.get("project_id") == pending["project_id"]
+            and cur.get("id") is not None and parse_time(cur["start"]) == parse_time(pending["start"])):
+        state["cli_timer"] = {"id": cur["id"], "project_id": cur["project_id"]}
+    save_state(state)
+    return cur
 
 
 # --------------------------------------------------------------- commands
@@ -328,7 +415,11 @@ def cmd_status(cfg, args):
     print("mode: %s" % ("writing" if writing(cfg) else "observation"))
     state = load_state()
     if state.get("manual_pause"):
-        print("manual pause: recorded (track resume)")
+        try:
+            age = elapsed(state["manual_pause"]["paused_at"])
+        except (KeyError, TypeError, Fail):
+            age = "unknown time"
+        print("manual pause: recorded %s ago (track resume)" % age)
     try:
         cur = Provider(cfg).current()
     except Fail as err:
@@ -346,7 +437,7 @@ def cmd_status(cfg, args):
 
 def cmd_start(cfg, args):
     entry, prov, state = target_entry(cfg, args), Provider(cfg), load_state()
-    cur = prov.current()
+    cur = current_timer(prov, state)
     if cur:
         if owned(state, cur) and cur.get("project_id") == entry["project_id"]:
             print("already running; nothing to do")
@@ -358,7 +449,7 @@ def cmd_start(cfg, args):
 
 def cmd_stop(cfg, args):
     prov, state = Provider(cfg), load_state()
-    cur = prov.current()
+    cur = current_timer(prov, state)
     if not cur:
         if state.pop("manual_pause", None) is not None:
             if writing(cfg):
@@ -380,7 +471,7 @@ def cmd_stop(cfg, args):
 
 def cmd_pause(cfg, args):
     prov, state = Provider(cfg), load_state()
-    cur = prov.current()
+    cur = current_timer(prov, state)
     if not cur:
         print("already paused" if state.get("manual_pause") else "no timer running")
         return 0
@@ -398,7 +489,7 @@ def cmd_pause(cfg, args):
 def cmd_resume(cfg, args):
     prov, state = Provider(cfg), load_state()
     pause = state.get("manual_pause")
-    cur = prov.current()
+    cur = current_timer(prov, state)
     if cur:
         if owned(state, cur):
             print("already running; nothing to do")
@@ -415,7 +506,7 @@ def cmd_resume(cfg, args):
 
 def cmd_switch(cfg, args):
     entry, prov, state = target_entry(cfg, args), Provider(cfg), load_state()
-    cur = prov.current()
+    cur = current_timer(prov, state)
     if cur:
         if not owned(state, cur):
             raise Fail("the running timer was not started by track; it is left alone")
@@ -424,6 +515,15 @@ def cmd_switch(cfg, args):
             return 0
         stop_owned(cfg, prov, cur)
         state.pop("cli_timer", None)
+        if writing(cfg):
+            try:
+                begin(cfg, prov, state, entry)
+            except Fail as err:
+                state["manual_pause"] = {"project_id": cur.get("project_id"), "paused_at": utc(now())}
+                save_state(state)
+                raise Fail("the old timer was stopped and the new one was not started (%s); "
+                           "the pause is recorded, use track resume or track start" % err)
+            return 0
     begin(cfg, prov, state, entry)
     return 0
 
@@ -434,6 +534,8 @@ def cmd_add(cfg, args):
     seconds = int((stop - start).total_seconds())
     if seconds <= 0 or start.microsecond or stop.microsecond:
         raise Fail("stop must be after start, in whole seconds")
+    if stop > now():
+        raise Fail("stop is in the future")
     day = timedelta(days=1)
     window = "?start_date=%s&end_date=%s" % (
         urllib.parse.quote(utc(start - day)), urllib.parse.quote(utc(stop + day)))
@@ -503,7 +605,11 @@ def main(argv):
         p.set_defaults(fn=fn)
     args = ap.parse_args(argv)
     try:
-        return args.fn(load_config(), args)
+        cfg = load_config()
+        if args.cmd in MUTATING:
+            with state_lock():
+                return args.fn(cfg, args)
+        return args.fn(cfg, args)
     except Fail as err:
         print("track: %s" % err, file=sys.stderr)
         return 1
