@@ -63,7 +63,7 @@ skills, so it is useful for partial integrity checks—not full restoration.
 | Session warm-up | Machine-local `~/.codex/hooks.json`, seeded from the tracked baseline; marker-gated; review hook trust | User hook in `~/.claude/settings.json`; marker-gated | No tracked startup hook; rely on `CLAUDE.md` plus local user settings | No startup shell hook; invoke `language-warmup` manually |
 | Model/UI/permissions | Existing `~/.codex/config.toml`, unmanaged | Machine-local `~/.claude/settings.json`, seeded once from the tracked baseline because Claude rewrites it at runtime; project-local overrides stay per repository | `~/.openclaude/settings.json`, unmanaged | `~/.config/opencode/opencode.json` or `opencode.jsonc`, unmanaged |
 | Agent roles | Tracked `~/.codex/agents/` defines the read-only `platform_lens`, `security_lens`, and `reliability_lens` planning reviewers | Opus main session orchestrates; `CLAUDE_CODE_SUBAGENT_MODEL=sonnet` for untyped subagents and workflow agents; tracked `~/.claude/agents/` defines `implementer`, `validator`, the `backend-go`, `platform-engineer`, `devops`, and `simplifier` personas, `reliability-reviewer` (Sonnet), `security-reviewer` (Opus), and `verifier` (Haiku) | Not configured | Not configured |
-| Session health | Not configured | `~/.claude/hooks/session-health.sh` drives the status line (model, directory, context tokens with the share of the auto-compact window, compactions with the automatic count; yellow `⚠` past the 150k smart zone with a manual `/compact` suggestion, or after 2 compactions of any kind; red `⛔` from 85% of `autoCompactWindow` or 2 automatic compactions) and a `SessionStart` compact hook that asks for the phase-boundary decision after an automatic or second compaction | Not configured | Not configured |
+| Session health | Not configured | `~/.claude/hooks/session-health.sh` drives the status line (model, directory, context tokens with the share of the auto-compact window, compactions with the automatic count; yellow `⚠` past the 150k smart zone with a manual `/compact` suggestion, or after 2 compactions of any kind; red `⛔` from 85% of `autoCompactWindow` or 2 automatic compactions) and a `SessionStart` compact hook that, after an automatic or second compaction, warns you and tells the agent to keep working and re-read earlier decisions from the spec, ticket, or handoff file | Not configured | Not configured |
 | Kubernetes MCP | Tracked safety profile + global registration helper; cluster paths stay local | Configure separately for Claude if needed | Configure separately in local OpenClaude settings if needed | Configure separately in `opencode.json` or `opencode.jsonc` if needed |
 | Managed skills | `~/.codex/skills/.system`, never touched | Client/plugin-managed locations remain separate | `openclaude skills` inventory remains client-managed | No client-managed skill root to preserve |
 
@@ -209,10 +209,10 @@ copyable update. They never weaken a client's sandbox globally.
 - `codex` enables its native turn-scoped macOS idle-sleep inhibitor; the other AI clients keep
   their default sleep behavior.
 - `docker` and `docker-compose` map to `nerdctl` and `nerdctl compose`.
-- `task-workspace --from <source-branch> [--goal <objective>] <workspace-name>
+- `task-workspace --from <source-branch> [--org <group>] [--goal <objective>] <workspace-name>
   <repository...>` creates or reuses canonical Git worktrees and generates the task contract.
   It lives in `zsh/.task-workspace.zsh` with `workspaces`, which reports each workspace's
-  repositories as clean, dirty, or unpushed, and `task-workspace-archive <name>`, which refuses
+  repositories as clean, dirty, or unpushed, and `task-workspace-archive <qualified-name>`, which refuses
   dirty or unpushed worktrees, moves ignored files such as `.scratch` and the root files to
   `~/workspaces/.archive/`, and removes the worktrees while keeping their branches. When the Orca
   CLI is on `PATH`, `task-workspace` also makes the worktrees visible in Orca; nothing requires it.
@@ -227,19 +227,34 @@ Codex 0.152.1, so revalidate it after Codex upgrades.
 
 ### Managed task workspaces
 
-`task-workspace` keeps its existing branch model: each repository uses the workspace name as
-its target branch unless `--target-branch` is supplied, and the target branch is created from
-the explicit `--from` branch only when it does not already exist. `--workspace` can still
-override the default `~/workspaces/<workspace-name>` root.
+`task-workspace` creates new tasks in `~/workspaces/<org>[/<client>]/<task>`. For a
+repository under `~/projects/<org>/<repo>`, it takes the organization from the primary Git
+checkout, including when the input is a linked worktree. For repositories under
+`~/projects/<org>/<client>/`, it includes the client when all inputs share it. Repositories
+from different clients of one organization go directly under that organization.
+
+Mixed or unknown organizations go under `_unassigned`. Use `--org <org>[/<client>]` to
+choose a group, or `--workspace <path>` to choose the exact destination. The task name
+remains the default branch name. `--target-branch` overrides it and `--from` supplies the
+base when the branch needs to be created.
 
 ```sh
 task-workspace \
   --from main \
-  --goal "Implement worker lifecycle while preserving existing repository contracts." \
-  feat/worker-lifecycle \
-  ~/projects/provision-worker \
-  ~/projects/app-stack-operator
+  --goal "Update checkout across the API and worker." \
+  feat/checkout \
+  ~/projects/acme/retail/api \
+  ~/projects/acme/retail/worker
 ```
+
+This creates `~/workspaces/acme/retail/feat/checkout`. A plain rerun of a legacy task
+reuses its flat directory when the manifest and registered worktrees match. Creating a
+task whose path is already owned by a different task stops before any branches are created.
+
+`workspaces` lists qualified names such as `acme/retail/feat/checkout`. Pass that name to
+`task-workspace-archive` from any directory. An absolute path or a path beginning with
+`./` or `../` selects an explicit location. Archives retain the task's directory structure
+under `~/workspaces/.archive/` or the configured `WORKSPACE_ARCHIVE_DIR`.
 
 The workspace root contains `.task-workspace.json`, a concise generated `AGENTS.md`, and one
 real Git worktree per repository. Canonical children are never symlinks or replacement

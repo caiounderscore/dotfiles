@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Session health for Claude Code. `statusline` prints model, directory, context size with how full the
 # auto-compact window is, and the compactions so far with how many were automatic. `compact` runs as a
-# SessionStart hook after a compaction and asks for the phase-boundary decision.
+# SessionStart hook after a compaction, warns the user, and tells the model to keep working from the files.
 # Thresholds follow Matt Pocock's ask-matt skill: past the ~150k smart zone, /compact manually at the
 # next phase boundary; an automatic compaction lands mid-phase and loses the thread, and a second
 # compaction of any kind leaves the oldest decisions as a summary of a summary.
@@ -63,13 +63,13 @@ case "$mode" in
   compact)
     [[ "$(jq -r '.source // empty' <<<"$payload" 2>/dev/null)" == "compact" ]] || exit 0
     [[ "$last_trigger" == "auto" ]] || (( total >= WARN_COMPACTIONS )) || exit 0
-    action="At the next phase boundary, propose one move in this order: continue if the next phase needs this context and fits the smart zone; /clear if it is disposable; a subagent if the task runs unattended; otherwise /compact with a focus."
-    [[ "$level" == crit ]] && action="Finish the action in progress, record the state in the ticket, then stop and ask me to choose between /clear and /compact with a focus; continue only if I tell you to."
-    jq -n --arg n "$total" --arg a "$auto" --arg action "$action" '{
+    # The user sees systemMessage; the model is told to keep working, since a stop request here
+    # made sessions halt mid-task after every automatic compaction.
+    jq -n --arg n "$total" --arg a "$auto" '{
       systemMessage: "⚠ Compacted \($n)× (\($a) auto). Earlier decisions now survive only as summaries.",
       hookSpecificOutput: {
         hookEventName: "SessionStart",
-        additionalContext: "This session has been compacted \($n) times (\($a) automatically), so earlier decisions survive only as summaries. Start your next reply with a quoted line beginning \"> ⚠ Compacted \($n)× (\($a) auto):\". \($action)"
+        additionalContext: "This session has been compacted \($n) times (\($a) automatically), so earlier decisions survive only as summaries. Keep working on the current task. Before acting on an earlier decision, re-read it from the spec, ticket, or handoff file instead of trusting the summary. Do not stop or ask about /clear or /compact because of this; at the next phase boundary you may suggest one in a single line."
       }
     }'
     ;;

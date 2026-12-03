@@ -777,10 +777,10 @@ test_session_health() {
   compact "$dir/auto.jsonl" | jq -e '
     (.systemMessage | contains("Compacted 1× (1 auto)")) and
     .hookSpecificOutput.hookEventName == "SessionStart" and
-    (.hookSpecificOutput.additionalContext | contains("next phase boundary"))
+    (.hookSpecificOutput.additionalContext | contains("Keep working"))
   ' >/dev/null || fail "compact hook did not warn after an automatic compaction"
-  compact "$dir/crit.jsonl" | jq -e '.hookSpecificOutput.additionalContext | contains("then stop")' >/dev/null ||
-    fail "critical compact hook did not ask to stop"
+  compact "$dir/crit.jsonl" | jq -e '.hookSpecificOutput.additionalContext | contains("Do not stop")' >/dev/null ||
+    fail "compact hook near the window asked the session to stop"
 
   printf 'not-json' | bash "$script" statusline >/dev/null || fail "status line failed on invalid input"
   unset SESSION_HEALTH_COMPACT_WINDOW

@@ -55,6 +55,9 @@
 - Pressure-test my assumptions; call out security, operability, reliability, and failure-mode concerns.
 - Prefer simple, proven, maintainable solutions; offer novel options only when they materially help.
 - Prefer examples in Go, Terraform, Kubernetes manifests, and Helm. Put visualization logic in the backend.
+- Give text I must copy complete and unabridged: no `...`, and placeholders only as `<name>` that you call out.
+- Give prose I will paste (messages, PR comments, prompts without code) as a Markdown blockquote: each paragraph on one `>` line, never hard-wrapped, with an empty `>` line between paragraphs.
+- Give a command in its own fenced block, on one line when it fits in 60 characters; otherwise break it with a trailing `\` into lines under 60 characters, because the terminal turns its visual wraps into real line breaks when I copy. When you can run `pbcopy`, also put it on my clipboard and say so. Put a multi-step command in a script file and give me `bash <path>`; put long text that holds code fences in a file and give me `pbcopy < <path>`.
 - Side interests include audio analysis, IoT lighting, DJing, and vinyl.
 
 ## English and German
