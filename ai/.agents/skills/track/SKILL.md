@@ -19,6 +19,10 @@ Run the `track` CLI (installed at `~/.local/bin/track`); never call the Toggl AP
 | `track stop` | Stops the timer started by `track`. |
 | `track add --project <name> --start <ISO> --stop <ISO>` | Creates a closed entry with exactly those times; both need a UTC offset. |
 | `track sync` | Publishes the closed, proven local intervals to Toggl (observation: prints the same decision, sends nothing). Reads the current timer and the user's entries first; a manual entry or timer always wins and the contested part goes to review. Safe to repeat. |
+| `track review` | Read-only list of pending uncertain windows, one `pending <id>:` line each with its real bounds, duration, reason and candidate projects. They never expire and never count as billable until decided. |
+| `track review <id> --confirm <project> [--first-minutes N]` | Confirms the whole window for the project, or only its first N minutes (the rest stays out of the hours). |
+| `track review <id> --part <project> <start> <end> [--part ...]` | Splits the window: explicit bounds for every project (`HH:MM[:SS]` on the window's local start date, or ISO with offset). Parts must fit inside the window and not overlap. `--share <project>=N` (a proportion with no bounds) is always refused and the item stays open. |
+| `track review <id> --discard` | Drops the window; it adds no time. |
 | `track auto enable` / `track auto disable` | Turns on or off the detached `track sync` that a pause, stop or signal starts; `track sync` by hand keeps working. |
 | `track report <espelho/interno/bladecp> <period> [--client X] [--project Y]` | Read-only report from the user's own Track entries, clipped to the period in the map's timezone. Period: `--day D`, `--week D`, `--month YYYY-MM` or `--from D --to D`. `espelho` is client-facing, requires `--client`, and never shows rates or money; `interno` adds the map's rates and fees in BRL; `bladecp` shows time by day and project only. Exit 2 means the query was incomplete. |
 | `track allowance [--client X] [--month YYYY-MM]` | Read-only monthly allowance of a client with an `allowances` entry in the map (hours and thresholds from the map): confirmed consumption, balance floored at zero, overage, and the local estimate labelled apart. Prints one `aviso:` line per client, month and threshold, once, only from a complete query. Exit 2 means the query was incomplete. |
@@ -37,6 +41,8 @@ Publishing:
 - Only with `"writing": true`. Every attempt starts with a read; an operation record is kept until the provider confirms the outcome, so a lost answer is looked up by exact start, stop and project and never sent twice. A manual start, stop or edit moves the contested part to the uncertain list, never publishes over it, and blocks automation (`external: manual`) until `track resume`.
 - `track status` shows `sync:` lines: the cause of the last failure (quota wait with its instant, rejected credential, locked Keychain, rate limit, network, provider error), the pending count and the last success. A 402 means zero calls until the reset; transient failures stop after `sync_attempts` spaced attempts and back off for `sync_cooldown_seconds`; a rejected credential suspends automatic sending until `track sync` is run by hand.
 - `track signal` never waits for the network: a transition may start a detached, bounded `track sync --auto`.
+
+- A decision applies once: it is recorded locally first, then the confirmed parts are published by the same `track sync` (observation mode prints the preview and sends nothing). Repeating the same decision changes nothing; a different one on a decided item is refused. Ask the user for the project and bounds; never infer them. Entries already at Toggl are never changed by a review.
 
 Rules:
 

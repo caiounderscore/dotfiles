@@ -2703,6 +2703,153 @@ run_test "A10 a 402 waits the full reset; 429, 5xx and a dropped connection stop
 run_test "A10 a signal returns without waiting for the network; auto disable and observation start nothing" test_a10_a_signal_returns_without_waiting_for_the_network
 run_test "invariant: the provider never holds two overlapping entries made by track" test_the_overlap_invariant_can_fail
 
+# ---------------------------------------------------------------- review (ticket 05)
+
+review_at() { TRACK_NOW_T="$(tstamp "$1")" run_in "$P/padoque" review "${@:2}"; [[ $RC -ne 0 ]] || check_invariants; }
+pending_ids() { sed -n 's/^pending \([0-9a-f]\{16\}\):.*/\1/p' "$OUT"; }
+tracked_secs() { sim_entries | jq '[.[] | select(.created_with == "dotfiles-track") | .duration] | add // 0'; }
+# alternation: A (padoque) at 08:55, B (bladecp) every 8 minutes from 09:00 to 09:56, A again at 10:00: window 09:00-10:00.
+alternate_for_an_hour() {
+  local ta=/dev/ttys061 tb=/dev/ttys062 m
+  sig 08:55:00 zsh command "$ta"
+  for m in 09:00 09:08 09:16 09:24 09:32 09:40 09:48 09:56; do SIG_DIR="$P/bladecp" sig "$m:00" zsh command "$tb"; done
+  SIG_DIR="$P/bladecp" sig 09:56:00 zsh command "$tb"  # a repeated event
+  sig 10:00:00 zsh command "$ta"
+  sig 10:00:00 zsh command "$ta"
+}
+
+test_a06_one_pending_proportion_keeps_it_open_bounds_make_two_entries_once() {
+  local id before total
+  reset_sim
+  sync_config true
+  alternate_for_an_hour
+  sync_at 10:05:00
+  before=$(tracked_secs)
+  review_at 10:05:00
+  assert_eq 0 "$RC" "review exit"
+  assert_eq 1 "$(pending_ids | wc -l | tr -d ' ')" "one pending item for the ambiguous window"
+  id=$(pending_ids)
+  assert_in "$OUT" "09:00:00-10:00:00" "the real bounds"
+  assert_in "$OUT" "1h00m00s" "the real duration"
+  assert_in "$OUT" "alternation" "the reason"
+  assert_in "$OUT" "Padoque / Data Consulting" "candidate A"
+  assert_in "$OUT" "BladeCP / Platform Engineering" "candidate B"
+  assert_eq "$before" "$(tracked_secs)" "listing publishes nothing"
+  total=$(state_sum)
+  review_at 10:05:00 "$id" --share 22=40 --share 23=20
+  assert_eq 1 "$RC" "a bare proportion is refused"
+  assert_eq "$total" "$(state_sum)" "and the state is unchanged"
+  review_at 10:05:00
+  assert_eq "$id" "$(pending_ids)" "the item stays open"
+  assert_eq "$before" "$(tracked_secs)" "nothing was published"
+  review_at 10:05:00 "$id" --part 22 09:00 09:40 --part 23 09:40 10:00
+  assert_eq 0 "$RC" "decision exit"
+  assert_eq $((before + 3600)) "$(tracked_secs)" "two entries, 40 plus 20 minutes"
+  assert_eq '[[22,2400],[23,1200]]' "$(sim_entries | jq -c '[.[] | select(.start >= "2026-12-03T12:00:00Z" and .start < "2026-12-03T13:00:00Z") | [.project_id, .duration]]')" "40 and 20 minutes at the simulator"
+  review_at 10:05:00
+  assert_eq "" "$(pending_ids)" "nothing is pending after the decision"
+  total=$(count_req POST)
+  review_at 10:05:00 "$id" --part 22 09:00 09:40 --part 23 09:40 10:00
+  assert_eq 0 "$RC" "the same decision again is accepted and changes nothing"
+  sync_at 10:06:00
+  assert_eq "$total" "$(count_req POST)" "no second entry"
+  assert_eq $((before + 3600)) "$(tracked_secs)" "the total is kept"
+  review_at 10:05:00 "$id" --discard
+  assert_eq 1 "$RC" "a different decision on a decided window is refused"
+}
+
+test_a06_two_tabs_of_one_project_count_one_hour() {
+  local t1=/dev/ttys063 t2=/dev/ttys064 m
+  reset_sim
+  sync_config true
+  for m in 09:00 09:08 09:16 09:24 09:32 09:40 09:48 09:56; do
+    sig "$m:00" zsh command "$t1"
+    sig "$m:00" zsh command "$t2"
+  done
+  sig 10:00:00 zsh command "$t1"
+  TRACK_NOW_T="$(tstamp 10:00:00)" run_in "$P/padoque" pause
+  sync_at 10:01:00
+  assert_eq 3600 "$(tracked_secs)" "two tabs, one hour"
+  assert_eq 1 "$(sim_entries | jq length)" "one entry"
+}
+
+test_a06_split_bounds_must_fit_the_window_and_not_overlap() {
+  local id total args
+  reset_sim
+  sync_config true
+  alternate_for_an_hour
+  review_at 10:05:00
+  id=$(pending_ids)
+  total=$(state_sum)
+  for args in "--part 22 09:00 09:40 --part 23 09:30 10:00" "--part 22 08:59 09:40" "--part 22 09:00 10:01" \
+    "--part 22 09:00 09:40 --part 23 09:40" "--part 22 09:40 09:40" "--part 22 09:00 09:20 --part 22 09:20 09:21 --part 23 09:20 09:30" \
+    "--part 99 09:00 09:10" "--confirm 22 --first-minutes 61" "--first-minutes 5" "--confirm 22 --discard"; do
+    # shellcheck disable=SC2086
+    review_at 10:05:00 "$id" $args
+    [[ $RC -ne 0 ]] || fail "refused: $args"
+    assert_eq "$total" "$(state_sum)" "state unchanged: $args"
+  done
+  assert_eq 0 "$(mutations)" "no provider mutation"
+  review_at 10:05:00
+  assert_eq "$id" "$(pending_ids)" "the item is still open"
+}
+
+test_a07_idle_window_survives_restart_and_month_and_each_decision_adds_its_minutes() {
+  local tab=/dev/ttys065 choice id base want
+  for choice in whole first6 discard; do
+    reset_sim
+    sync_config true
+    sig 14:00:00 zsh command "$tab"; sig 14:02:00 zsh command "$tab"
+    status_at 14:12:00
+    sig 14:20:00 zsh command "$tab"
+    sync_at 14:25:00
+    base=$(tracked_secs)
+    assert_eq 120 "$base" "only the proven two minutes are outside the review"
+    review_at 14:25:00
+    assert_eq 1 "$(pending_ids | wc -l | tr -d ' ')" "one pending item ($choice)"
+    assert_in "$OUT" "14:02:00-14:20:00" "bounds ($choice)"
+    assert_in "$OUT" "0h18m00s" "eighteen minutes ($choice)"
+    id=$(pending_ids)
+    review_at 14:26:00  # a restart is a new process; a month later the window is still there
+    TRACK_NOW_T=2027-01-05T09:00:00-03:00 run_in "$P/padoque" review
+    assert_eq "$id" "$(pending_ids)" "after the month change ($choice)"
+    assert_eq "$base" "$(tracked_secs)" "waiting adds nothing to the billable total ($choice)"
+    case "$choice" in
+      whole) review_at 14:26:00 "$id" --confirm 22; want=$((base + 1080)) ;;
+      first6) review_at 14:26:00 "$id" --confirm 22 --first-minutes 6; want=$((base + 360)) ;;
+      discard) review_at 14:26:00 "$id" --discard; want=$base ;;
+    esac
+    assert_eq 0 "$RC" "decision exit ($choice)"
+    assert_eq "$want" "$(tracked_secs)" "added minutes ($choice)"
+    review_at 14:27:00
+    assert_eq "" "$(pending_ids)" "decided ($choice)"
+  done
+}
+
+test_review_in_observation_records_the_decision_and_previews_the_publication() {
+  local id
+  reset_sim
+  sync_config false
+  alternate_for_an_hour
+  review_at 10:05:00
+  id=$(pending_ids)
+  review_at 10:05:00 "$id" --part 22 09:00 09:40 --part 23 09:40 10:00
+  assert_eq 0 "$RC" "decision exit"
+  assert_in "$OUT" "observation: would send POST" "the publication is a preview"
+  assert_eq 0 "$(mutations)" "zero provider mutations"
+  review_at 10:05:00
+  assert_eq "" "$(pending_ids)" "the decision was recorded"
+  sync_config true
+  sync_at 10:06:00
+  assert_eq 1 "$(sim_entries | jq '[.[] | select(.project_id == 23)] | length')" "published later through the same path"
+}
+
+run_test "A06 one pending item; a proportion alone keeps it open; bounds give 40 and 20 minutes once" test_a06_one_pending_proportion_keeps_it_open_bounds_make_two_entries_once
+run_test "A06 two tabs of one project count one hour" test_a06_two_tabs_of_one_project_count_one_hour
+run_test "A06 split bounds must fit the window and not overlap" test_a06_split_bounds_must_fit_the_window_and_not_overlap
+run_test "A07 the idle window outlives a restart and a month and each decision adds 18, 6 or 0 minutes" test_a07_idle_window_survives_restart_and_month_and_each_decision_adds_its_minutes
+run_test "review in observation records the decision and previews the publication" test_review_in_observation_records_the_decision_and_previews_the_publication
+
 # ---------------------------------------------------------------- allowance
 
 readonly NOTIFY_LOG="$TEST_ROOT_REAL/notify.log"

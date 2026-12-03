@@ -1470,6 +1470,98 @@ def cmd_auto(cfg, args):
     return 0
 
 
+# ----------------------------------------------------------------- review
+# A pending item is an uncertain window of state["activity"]["uncertain"], never expiring and never billable. A
+# decision moves exactly the confirmed parts into state["activity"]["closed"] (reason "review") under the lock and
+# records it in state["reviewed"] before anything is published; publishing is the existing sync. What the person
+# does not assign stays out of the confirmed total. A part must lie inside the window and parts never overlap, so
+# their sum cannot exceed it. Repeating a decision finds the window gone and its recorded decision equal: no-op.
+
+def wid_of(w):
+    return hashlib.sha256(("w|%s|%s|%s" % (w["project_id"], w["start"], w["end"])).encode()).hexdigest()[:16]
+
+
+def review_bound(cfg, text, win):
+    """An ISO time with offset, or HH:MM[:SS] on the local date the window starts."""
+    if "T" in text:
+        return parse_time(text)
+    try:
+        clock = datetime.strptime(text, "%H:%M:%S" if text.count(":") == 2 else "%H:%M").time()
+    except ValueError:
+        raise Fail("time %r is neither HH:MM[:SS] nor ISO 8601 with an offset" % text)
+    tz = report_tz(cfg)
+    return datetime.combine(at(win["start"]).astimezone(tz).date(), clock, tzinfo=tz)
+
+
+def review_parts(cfg, args, win):
+    """The confirmed parts [(project entry, start, end)] the arguments ask for; Fail when they are not a valid rateio."""
+    ws, we = at(win["start"]), at(win["end"])
+    if args.confirm:
+        end = we
+        if args.first_minutes is not None:
+            if args.first_minutes <= 0 or ws + timedelta(minutes=args.first_minutes) > we:
+                raise Fail("--first-minutes must be between 1 and the window's length")
+            end = ws + timedelta(minutes=args.first_minutes)
+        parts = [(project_by_name(cfg, args.confirm), ws, end)]
+    else:
+        parts = [(project_by_name(cfg, p), review_bound(cfg, a, win), review_bound(cfg, b, win)) for p, a, b in args.part]
+    for _, a, b in parts:
+        if not ws <= a < b <= we:
+            raise Fail("every part needs bounds that start before they end and lie inside the window")
+    parts.sort(key=lambda p: p[1])
+    if any(x[2] > y[1] for x, y in zip(parts, parts[1:])):
+        raise Fail("the parts overlap each other")
+    return parts
+
+
+def review_list(cfg, state):
+    tz = report_tz(cfg)
+    items = (state.get("activity") or {}).get("uncertain", [])
+    for w in items:
+        a, b = at(w["start"]).astimezone(tz), at(w["end"]).astimezone(tz)
+        names = [label(cfg, p) for p in dict.fromkeys([w["project_id"]] + list(w.get("other_project_ids", [])))]
+        print("pending %s: %s-%s (%s, %s); candidates: %s" % (
+            wid_of(w), a.strftime("%Y-%m-%d %H:%M:%S"), b.strftime("%H:%M:%S" if a.date() == b.date() else "%Y-%m-%d %H:%M:%S"),
+            fmt_dur(int((b - a).total_seconds())), clean(w["reason"]), "; ".join(names)))
+    if not items:
+        print("review: nothing pending")
+
+
+def cmd_review(cfg, args):
+    if args.id is None:
+        review_list(cfg, load_state())
+        return 0
+    chosen = [bool(args.discard), bool(args.confirm), bool(args.part), bool(args.share)]
+    if sum(chosen) != 1 or (args.first_minutes is not None and not args.confirm):
+        raise Fail("give exactly one of --confirm PROJECT [--first-minutes N], --part PROJECT START END (repeatable) or --discard")
+    if args.share:
+        raise Fail("a proportion does not say which minutes belong to which project; the item stays open (give bounds with --part)")
+    asked = json.dumps([bool(args.discard), args.confirm and project_by_name(cfg, args.confirm)["project_id"], args.first_minutes,
+                        [[project_by_name(cfg, p)["project_id"], a, b] for p, a, b in args.part or []]])
+    with state_lock():
+        state = load_state()
+        run_events(cfg, state, final=(now(), None))
+        act = state.setdefault("activity", {})
+        win = next((w for w in act.get("uncertain", []) if wid_of(w) == args.id), None)
+        done = (state.get("reviewed") or {}).get(args.id)
+        if win is None:
+            if done and done["decision"] == asked:
+                print("review: %s was already decided this way; nothing changed" % args.id)
+                return 0
+            raise Fail("no pending item %s%s" % (args.id, " (it was decided differently)" if done else ""))
+        parts = [] if args.discard else review_parts(cfg, args, win)
+        for entry, a, b in parts:
+            item = {"project_id": entry["project_id"], "start": utc(a), "end": utc(b), "reason": "review"}
+            item["iid"] = iid_of(item)
+            act.setdefault("closed", []).append(item)
+        act["uncertain"].remove(win)
+        state.setdefault("reviewed", {})[args.id] = {"decision": asked, "at": utc(now())}
+        save_state(state)
+    print("review: %s %s" % (args.id, "discarded" if args.discard else "confirmed %s" % "; ".join(
+        "%s %s-%s" % (label(cfg, e["project_id"]), local_time(cfg, utc(a)), local_time(cfg, utc(b))) for e, a, b in parts)))
+    return cmd_sync(cfg, argparse.Namespace(auto=False))
+
+
 def spawn_params():
     """The detached sync starts from "/" with HOME and a fixed PATH only, so no repository path travels in PWD or
     OLDPWD. Test mode adds the TRACK_* and FAKE_* variables and the caller's PATH (the fake Keychain lives there)."""
@@ -2169,6 +2261,14 @@ def main(argv):
     when.add_argument("--from", dest="date_from", metavar="YYYY-MM-DD")
     rp.add_argument("--to", dest="date_to", metavar="YYYY-MM-DD")
     rp.set_defaults(fn=cmd_report)
+    vp = sub.add_parser("review", help="list pending uncertain windows, or decide one")
+    vp.add_argument("id", nargs="?")
+    vp.add_argument("--confirm", metavar="PROJECT")
+    vp.add_argument("--first-minutes", type=int, metavar="N")
+    vp.add_argument("--part", nargs=3, action="append", metavar=("PROJECT", "START", "END"))
+    vp.add_argument("--share", action="append", metavar="PROJECT=N", help="a proportion alone is always refused")
+    vp.add_argument("--discard", action="store_true")
+    vp.set_defaults(fn=cmd_review)
     lp = sub.add_parser("allowance")
     lp.add_argument("--client")
     lp.add_argument("--month", metavar="YYYY-MM")
