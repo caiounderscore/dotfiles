@@ -19,6 +19,7 @@ import json
 import os
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -51,6 +52,10 @@ LABELS = {"remote": "remoto", "onsite": "presencial"}
 
 
 class Fail(Exception):
+    pass
+
+
+class Busy(Fail):
     pass
 
 
@@ -128,7 +133,7 @@ def state_lock(timeout=None):
                     break
                 except OSError as err:
                     if err.errno not in (errno.EWOULDBLOCK, errno.EAGAIN) or time.monotonic() >= give_up:
-                        raise Fail("state is busy")
+                        raise Busy("state is busy")
                     time.sleep(0.05)
         yield
     finally:
@@ -382,9 +387,23 @@ def utc(dt):
     return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def test_env(name):
+    """Synthetic platform metadata (clock, tab, foreground, FocusBreaks directory) is honored only in test mode."""
+    return os.environ.get(name) if os.environ.get("TRACK_TEST") == "1" else None
+
+
+def real_now():
+    return datetime.now(timezone.utc).replace(microsecond=0)
+
+
 def now():
-    override = os.environ.get("TRACK_NOW")  # tests control the clock; an empty value means the real one
-    return parse_time(override).astimezone(timezone.utc) if override else datetime.now(timezone.utc).replace(microsecond=0)
+    override = test_env("TRACK_NOW")
+    return parse_time(override).astimezone(timezone.utc) if override else real_now()
+
+
+def provider_now():
+    """The clock for anything sent to or compared with the provider: real, unless the provider is the loopback simulator."""
+    return now() if urllib.parse.urlparse(base_url()).hostname in LOOPBACK else real_now()
 
 
 def parse_time(text):
@@ -433,7 +452,7 @@ def stop_owned(cfg, prov, cur):
 
 
 def begin(cfg, prov, state, entry):
-    start = utc(now())
+    start = utc(provider_now())
     body = new_entry(cfg, entry, start=start, duration=-1)
     if writing(cfg):
         # Written before the POST: if the response is lost, the next command can recognise the entry.
@@ -468,6 +487,8 @@ def current_timer(prov, state):
 # --------------------------------------------------------------- activity
 # Local preview of the intervals that activity signals open, switch and close. Nothing here talks to the provider:
 # publishing closed intervals is a later step. State lives under state["activity"]; times are UTC strings.
+# Confirmed time never overlaps other confirmed time or an uncertain window, and a visit with no proven
+# duration (a single action) never earns time: its span goes to an uncertain window.
 
 def at(text):
     return parse_time(text)
@@ -481,9 +502,10 @@ def idle_limit(cfg):
 def foreground():
     """The selected terminal tab as {"status": ..., "tab": ...}: the one place that knows the platform.
 
-    TRACK_FOREGROUND injects synthetic metadata. shortcut: Ghostty exposes a terminal id but no tty to the shell
-    (checked in its AppleScript docs), so a real Mac reports "unmapped" instead of guessing; map it in the pilot."""
-    raw = os.environ.get("TRACK_FOREGROUND")
+    TRACK_FOREGROUND injects synthetic metadata (test mode only). shortcut: Ghostty exposes a terminal id but no tty
+    to the shell (checked in its AppleScript docs), so a real Mac reports "unmapped" instead of guessing; map it in
+    the pilot."""
+    raw = test_env("TRACK_FOREGROUND")
     if raw:
         try:
             data = json.loads(raw)
@@ -502,6 +524,11 @@ def origin_doubt(fg, tab):
     return None if fg.get("tab") == tab else "tab not in foreground"
 
 
+def proven(p):
+    """A foreign project earns time only after a second action: a single visit has no proven duration."""
+    return p["xfirst"] != p["last"]
+
+
 def last_proven(act):
     times = [at(act["interval"]["last"])]
     if act.get("pending"):
@@ -509,31 +536,59 @@ def last_proven(act):
     return max(times)
 
 
+def recorded_until(act):
+    """The latest instant anything was recorded at: a signal before it means the clock went backwards."""
+    times = [at(act["interval"]["last"])] if act.get("interval") else []
+    times += [at(act["pending"]["last"])] if act.get("pending") else []
+    times += [at(act["gap"]["end"])] if act.get("gap") else []
+    times += [at(x["end"]) for x in act.get("closed", []) + act.get("uncertain", [])]
+    return max(times) if times else None
+
+
 def close(act, end, reason):
     iv = act.pop("interval", None)
-    if iv and end > at(iv["start"]):  # a visit with no proven duration yields zero minutes
+    if iv and end > at(iv["start"]):
         act.setdefault("closed", []).append(
             {"project_id": iv["project_id"], "start": iv["start"], "end": utc(end), "reason": reason})
 
 
+def window(act, start, end, reason, pid, others=()):
+    act.setdefault("uncertain", []).append({"start": utc(start) if isinstance(start, datetime) else start,
+                                            "end": utc(end) if isinstance(end, datetime) else end,
+                                            "reason": reason, "project_id": pid, "other_project_ids": list(others)})
+
+
 def commit_pending(act):
-    """The block ended with the switch proven: A ends where B began, B continues."""
-    p = act.pop("pending", None)
-    if p:
-        close(act, at(p["first"]), "switch")
-        act["interval"] = {"project_id": p["project_id"], "start": p["first"], "last": p["last"],
-                           "tabs": p["tabs"], "by": p["by"]}
+    """B proved a duration: A ends at the first foreign action and B continues from its own first action."""
+    p = act.pop("pending")
+    pid = act["interval"]["project_id"]
+    close(act, at(p["first"]), "switch")
+    if p["xfirst"] != p["first"]:  # unproven visits before B belong to a window
+        window(act, p["first"], p["xfirst"], "alternation", pid, p["seen"])
+    act["interval"] = {"project_id": p["project_id"], "start": p["xfirst"], "last": p["last"],
+                       "tabs": p["tabs"], "by": p["by"]}
 
 
 def end_block(act, end, reason, gap=False):
-    """Closes the block at `end` (default: last proven work). `gap` marks that no human boundary explains what follows."""
+    """Closes the block at `end` (default: last proven work) and returns the instant everything up to which is
+    accounted for. An unproven foreign visit leaves A with its own last action and the rest in a window."""
     if "interval" not in act:
-        return
-    commit_pending(act)
+        return None
+    p = act.get("pending")
+    covered = None
+    if p and proven(p):
+        commit_pending(act)
+    elif p:
+        iv = act["interval"]
+        window(act, iv["last"], p["last"], "alternation", iv["project_id"], p["seen"])
+        covered, end = at(p["last"]), None
+        act.pop("pending")
     end = end or at(act["interval"]["last"])
     close(act, end, reason)
+    covered = max(end, covered) if covered else end
     if gap:
-        act["gap"] = {"end": utc(end), "reason": reason}
+        act["gap"] = {"end": utc(covered), "reason": reason}
+    return covered
 
 
 def settle_idle(cfg, act, t):
@@ -549,33 +604,50 @@ def add_tab(entry, tab):
 def work(act, pid, tab, t, by):
     """A foreground human action in project `pid`."""
     stamp = utc(t)
-    p = act.get("pending")
-    if p and act["interval"]["project_id"] != pid and p["project_id"] != pid:
-        commit_pending(act)  # a third project: B is settled as a switch before C is considered
     iv = act.get("interval")
     if iv is None:
         gap = act.pop("gap", None)
         if gap:
-            act.setdefault("uncertain", []).append(
-                {"start": gap["end"], "end": stamp, "reason": gap["reason"], "project_id": pid})
+            window(act, gap["end"], stamp, gap["reason"], pid)
         act["interval"] = {"project_id": pid, "start": stamp, "last": stamp, "tabs": [tab] if tab else [], "by": by}
         return
     p = act.get("pending")
     if iv["project_id"] == pid:
-        if p:  # A -> B -> A: keep A, hand the ambiguous part to review in one window
-            if p["first"] != p["last"]:
-                act.setdefault("uncertain", []).append({"start": p["first"], "end": stamp, "reason": "alternation",
-                                                        "project_id": pid, "other_project_id": p["project_id"]})
+        if p:  # A -> B -> A: A's confirmed time ends at the first foreign action, the rest is one window
             act.pop("pending")
-        if t > at(iv["last"]):
-            iv["last"] = stamp
-        add_tab(iv, tab)
-    elif p:
+            start = at(p["first"])
+            window(act, start, stamp, "alternation", pid, p["seen"])
+            close(act, start, "alternation")
+            act["interval"] = {"project_id": pid, "start": stamp, "last": stamp, "tabs": list(iv["tabs"]), "by": iv["by"]}
+            add_tab(act["interval"], tab)
+        else:
+            if t > at(iv["last"]):
+                iv["last"] = stamp
+            add_tab(iv, tab)
+    elif p is None:
+        act["pending"] = {"project_id": pid, "first": stamp, "xfirst": stamp, "last": stamp, "seen": [pid],
+                          "tabs": [tab] if tab else [], "by": by}
+    elif p["project_id"] == pid:
         if t > at(p["last"]):
             p["last"] = stamp
         add_tab(p, tab)
+    elif proven(p):
+        commit_pending(act)  # B earned its time; this action is relative to B now
+        work(act, pid, tab, t, by)
+    else:  # an unproven visit followed by another project: the window just grows
+        p["seen"] = p["seen"] + [pid] if pid not in p["seen"] else p["seen"]
+        p.update(project_id=pid, xfirst=stamp, last=stamp)
+        add_tab(p, tab)
+
+
+def clock_back(act, pid, t):
+    """A signal older than what is recorded: no confirmed time; one window with the signals' own bounds."""
+    stamp = utc(t)
+    last = (act.get("uncertain") or [None])[-1]
+    if last and last["reason"] == "clock":
+        last["start"], last["end"] = min(last["start"], stamp), max(last["end"], stamp)
     else:
-        act["pending"] = {"project_id": pid, "first": stamp, "last": stamp, "tabs": [tab] if tab else [], "by": by}
+        window(act, stamp, stamp, "clock", pid)
 
 
 def leave(act, tab):
@@ -588,7 +660,7 @@ def leave(act, tab):
         p["tabs"] = [x for x in p["tabs"] if x != tab]
     if iv["tabs"]:
         return
-    if p and p["tabs"]:
+    if p and p["tabs"] and proven(p):
         commit_pending(act)
         return
     end_block(act, None, "exit", gap=True)
@@ -602,10 +674,15 @@ def note_candidate(act, t, pid, by, reason):
         del items[:-MAX_CANDIDATES]
 
 
-# FocusBreaks: passive reading of the coordinator's recovery file; never the socket, never the file's mtime.
+# FocusBreaks: passive reading of the coordinator's recovery file; never the socket, never the file's mtime,
+# never the coordinator's lock.
+
+FOCUS_PHASES = ("inactive", "working", "breakDue", "overlayActive", "paused", "completed")
+READ_ERRORS = (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError)
+
 
 def focus_root():
-    return os.environ.get("TRACK_FOCUSBREAKS_DIR") or os.path.join(home(), "Library", "Application Support", "FocusBreaks")
+    return test_env("TRACK_FOCUSBREAKS_DIR") or os.path.join(home(), "Library", "Application Support", "FocusBreaks")
 
 
 def open_private(path):
@@ -621,23 +698,49 @@ def open_private(path):
     return fd
 
 
+def focus_alive():
+    """Whether the coordinator holds its lock, asked with F_GETLK so that the lock is never taken: the app starts
+    with LOCK_EX|LOCK_NB and a held probe would make it fail with alreadyRunning.
+
+    Limits: macOS only (flock holders show up in F_GETLK there, and the struct layout is Darwin's), and it says the
+    lock is held, not that the coordinator is responsive."""
+    if sys.platform != "darwin":
+        raise OSError("liveness probe is macOS only")
+    fd = open_private(os.path.join(focus_root(), "runtime", "coordinator.lock"))
+    if fd is None:
+        return False
+    try:
+        reply = fcntl.fcntl(fd, fcntl.F_GETLK, struct.pack("qqihh", 0, 0, 0, fcntl.F_WRLCK, 0))
+        return struct.unpack("qqihh", reply)[3] != fcntl.F_UNLCK
+    finally:
+        os.close(fd)
+
+
+def parse_focus(raw, day):
+    """The sample in a recovery record, None when it belongs to another day; ValueError when it cannot be trusted."""
+    record = json.loads(raw)
+    if not isinstance(record, dict) or record.get("schemaVersion") != 1:
+        raise ValueError("unknown recovery schema")
+    if record.get("localDay") != day:
+        return None
+    coordinator = record.get("coordinator")
+    snap = coordinator.get("snapshot") if isinstance(coordinator, dict) else None
+    if not isinstance(snap, dict):
+        raise ValueError("no snapshot")
+    session, revision, phase = snap.get("sessionID"), snap.get("revision"), snap.get("phase")
+    if (session is not None and not isinstance(session, str)) or isinstance(revision, bool) \
+            or not isinstance(revision, int) or revision < 0 or phase not in FOCUS_PHASES:
+        raise ValueError("unexpected snapshot")
+    return {"session": session, "revision": revision, "phase": phase} if session is not None or phase == "inactive" else None
+
+
 def read_focus(cfg, t):
     """The coordinator's (session, revision, phase), or None when the app is not running.
 
-    Raises OSError or ValueError when the recovery file cannot be trusted."""
-    lock = open_private(os.path.join(focus_root(), "runtime", "coordinator.lock"))
-    if lock is None:
+    Raises when the app is alive but its recovery file cannot be trusted (unreadable, partial, wrong mode, unknown
+    schema)."""
+    if not focus_alive():
         return None
-    try:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            fcntl.flock(lock, fcntl.LOCK_UN)
-            return None  # nobody holds the coordinator's lock: a stale socket or file means the app is gone
-        except OSError as err:
-            if err.errno not in (errno.EWOULDBLOCK, errno.EAGAIN):
-                raise
-    finally:
-        os.close(lock)
     fd = open_private(os.path.join(focus_root(), "state", "session-state.json"))
     if fd is None:
         return None
@@ -645,15 +748,7 @@ def read_focus(cfg, t):
         raw = fh.read(8 * 1024 * 1024 + 1)
     if len(raw) > 8 * 1024 * 1024:
         raise ValueError("recovery file too large")
-    record = json.loads(raw)
-    snap = record["coordinator"]["snapshot"]
-    day = t.astimezone(report_tz(cfg)).strftime("%Y-%m-%d")
-    if record["schemaVersion"] != 1 or record["localDay"] != day:
-        return None
-    sample = {"session": snap.get("sessionID"), "revision": snap["revision"], "phase": snap["phase"]}
-    if not isinstance(sample["revision"], int) or sample["revision"] < 0 or not isinstance(sample["phase"], str):
-        raise ValueError("unexpected snapshot")
-    return sample if sample["session"] is not None or sample["phase"] == "inactive" else None
+    return parse_focus(raw, t.astimezone(report_tz(cfg)).strftime("%Y-%m-%d"))
 
 
 def focus_observe(prev, cur, tracking):
@@ -670,7 +765,7 @@ def focus_observe(prev, cur, tracking):
     if cur is None:
         return (None, None, cur) if prev["phase"] in ("inactive", "completed") else (*lost, cur)
     if prev is None:
-        return (*lost, cur) if cur["phase"] in FOCUS_HOLD else (None, None, cur)
+        return (*lost, cur)
     step = cur["revision"] - prev["revision"]
     if prev["phase"] in ("inactive", "completed") and cur["phase"] == "working" and step == 1:
         return None, None, cur
@@ -683,12 +778,27 @@ def focus_observe(prev, cur, tracking):
     return None, None, cur
 
 
+def flag_window(act, t, why):
+    """Closes the open interval and flags everything after the last proven work as uncertain."""
+    pid = act["interval"]["project_id"]
+    start = last_proven(act)
+    covered = end_block(act, None, why)
+    window(act, max(start, covered), t, why, pid)
+
+
 def watch_focus(cfg, act, t, external):
     try:
-        cur = read_focus(cfg, t)
+        try:
+            cur = read_focus(cfg, t)
+        except READ_ERRORS:
+            time.sleep(0.2)  # the coordinator writes atomically and then chmods: a wrong mode can be seen transiently
+            cur = read_focus(cfg, t)
         act.pop("focus_unreadable", None)
-    except (OSError, ValueError, KeyError, TypeError):
-        act["focus_unreadable"] = True
+    except READ_ERRORS:
+        if not act.get("focus_unreadable"):  # fail closed, and flag the span once
+            act["focus_unreadable"] = True
+            if "interval" in act and not external:
+                flag_window(act, t, "focus-unreadable")
         return
     decision, why, new = focus_observe(act.get("focus"), cur, "interval" in act and not external)
     if new is None:
@@ -698,23 +808,117 @@ def watch_focus(cfg, act, t, external):
     if decision == "pause":
         end_block(act, None, "focus-pause")
     elif decision == "review":
-        pid, end = act["interval"]["project_id"], last_proven(act)
-        end_block(act, None, why)
-        act.setdefault("uncertain", []).append({"start": utc(end), "end": utc(t), "reason": why, "project_id": pid})
+        flag_window(act, t, why)
 
 
-def evolve(cfg, state, t, action=None):
+def evolve(cfg, state, t, action=None, focus=True):
     """Applies deadlines, the FocusBreaks reading and then `action` to the activity state; True when it changed."""
     act = copy.deepcopy(state.get("activity") or {})
     external = (state.get("external") or {}).get("kind")  # a manual timer or on-site visit owns the time
     settle_idle(cfg, act, t)
-    watch_focus(cfg, act, t, external)
+    if focus:
+        watch_focus(cfg, act, t, external)
     if action:
         action(act, external)
     if act == (state.get("activity") or {}):
         return False
     state["activity"] = act
     return True
+
+
+# Signals that could not take the lock wait in a spool; signals that could not be recorded at all are counted.
+
+def state_dir():
+    return os.path.dirname(state_path())
+
+
+def append_private(path, data):
+    os.makedirs(state_dir(), mode=0o700, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        os.write(fd, data)
+    finally:
+        os.close(fd)
+
+
+def spool_signal(ev):
+    append_private(os.path.join(state_dir(), "spool"), (json.dumps(ev, sort_keys=True) + "\n").encode())
+
+
+def note_lost():
+    with contextlib.suppress(OSError):
+        append_private(os.path.join(state_dir(), "lost"), b"x\n")
+
+
+def lost_count():
+    try:
+        with open(os.path.join(state_dir(), "lost"), "rb") as fh:
+            return fh.read(1 << 20).count(b"\n")
+    except OSError:
+        return 0
+
+
+def take_spool(state):
+    """Spooled signals not yet applied, and the files they came from (deleted once the state is saved)."""
+    directory = state_dir()
+    spool = os.path.join(directory, "spool")
+    if os.path.exists(spool):
+        os.replace(spool, "%s.merging.%s" % (spool, os.urandom(4).hex()))  # later appends start a new file
+    files = sorted(os.path.join(directory, n) for n in os.listdir(directory) if n.startswith("spool.merging."))
+    done, events = set(state.get("spool_applied", [])), []
+    for path in files:
+        with open(path) as fh:
+            for line in fh:
+                with contextlib.suppress(ValueError):
+                    ev = json.loads(line)
+                    if isinstance(ev, dict) and ev.get("id") not in done and isinstance(ev.get("t"), str):
+                        events.append(ev)
+    return files, events
+
+
+def signal_action(ev):
+    t = at(ev["t"])
+    by = {"source": ev["source"], "kind": ev["kind"]}
+    if ev.get("session"):
+        by["session"] = ev["session"]
+
+    def action(act, external):
+        if ev["kind"] == "exit":
+            leave(act, ev["tab"])
+        elif ev["kind"] in WORK_KINDS and ev.get("pid") is not None and not external:
+            pid = ev["pid"]
+            if ev.get("doubt"):
+                note_candidate(act, t, pid, by, ev["doubt"])
+            elif act.get("focus_unreadable"):
+                note_candidate(act, t, pid, by, "focus-unreadable")
+            elif (act.get("focus") or {}).get("phase") in FOCUS_HOLD:
+                note_candidate(act, t, pid, by, "during focus hold")
+            # shortcut: an agent prompt hook is not independent evidence of a human; a scheduled or looped prompt in
+            # the selected tab keeps an interval alive until the idle limit. The pilot decides how to tell them apart.
+            elif (recorded_until(act) or t) > t:
+                clock_back(act, pid, t)
+            else:
+                work(act, pid, ev["tab"], t, by)
+    return action
+
+
+def run_events(cfg, state, live=None, final=None):
+    """Applies spooled signals and the live one in time order, then `final` = (time, action); saves when changed."""
+    files, spooled = take_spool(state)
+    events = sorted(spooled + ([live] if live else []), key=lambda e: e["t"])
+    changed = False
+    for i, ev in enumerate(events):
+        changed |= evolve(cfg, state, at(ev["t"]), signal_action(ev), focus=final is None and i == len(events) - 1)
+    if final:
+        changed |= evolve(cfg, state, final[0], final[1])
+    if spooled:
+        state["spool_applied"] = (state.get("spool_applied", []) + [e.get("id") for e in spooled])[-200:]
+        changed = True
+    if changed:
+        save_state(state)
+    for path in files:
+        with contextlib.suppress(OSError):
+            os.unlink(path)
 
 
 def explicit_end(cfg, state, reason):
@@ -724,8 +928,7 @@ def explicit_end(cfg, state, reason):
     def action(act, external):
         if "interval" in act and not external:
             end_block(act, max(t, last_proven(act)), reason)
-    if evolve(cfg, state, t, action):
-        save_state(state)
+    run_events(cfg, state, final=(t, action))
 
 
 def read_payload(args):
@@ -735,40 +938,37 @@ def read_payload(args):
         return None, None
     try:
         data = json.loads(sys.stdin.read(1 << 20))
-    except (ValueError, OSError):
+    except (ValueError, OSError, RecursionError):
         return None, None
     cwd = data.get("cwd") if isinstance(data, dict) and isinstance(data.get("cwd"), str) else None
     sid = data.get("session_id") if isinstance(data, dict) and isinstance(data.get("session_id"), str) else None
     return (cwd if cwd and os.path.isabs(cwd) else None), (hashlib.sha256(sid.encode()).hexdigest()[:12] if sid else None)
 
 
-def cmd_signal(cfg, args):
-    """Records one activity signal locally and returns: no network, no provider, bounded lock wait."""
+def build_event(cfg, args):
+    """Everything about the signal that must be decided at the instant it happens, before any lock is taken: the
+    project (Git may run) and whether the selected tab is the signal's tab."""
     cwd, session = args.payload
-    tab = os.environ.get("TRACK_TAB") or None
-    t = now()
-    state = load_state()
-    by = {"source": args.source, "kind": args.kind}
-    if session:
-        by["session"] = session
+    tab = test_env("TRACK_TAB") or os.environ.get("TRACK_TTY") or None
+    ev = {"id": os.urandom(6).hex(), "t": utc(now()), "source": args.source, "kind": args.kind, "tab": tab,
+          "pid": None, "doubt": None, "session": session}
+    if args.kind in WORK_KINDS:
+        entry, _, _ = resolve(cfg, cwd or os.getcwd())
+        if entry is not None and entry.get("project_id"):  # unmapped or explicit-only roots are not ours to count
+            ev["pid"], ev["doubt"] = entry["project_id"], origin_doubt(foreground(), tab)
+    return ev
 
-    def action(act, external):
-        if args.kind == "exit":
-            leave(act, tab)
-        elif args.kind in WORK_KINDS and not external:
-            entry, _, _ = resolve(cfg, cwd or os.getcwd())
-            if entry is None or not entry.get("project_id"):
-                return  # outside the mapped projects, or a root that needs an explicit project: not ours to count
-            pid = entry["project_id"]
-            doubt = origin_doubt(foreground(), tab)
-            if doubt:
-                note_candidate(act, t, pid, by, doubt)
-            elif (act.get("focus") or {}).get("phase") in FOCUS_HOLD:
-                note_candidate(act, t, pid, by, "during focus hold")
-            else:
-                work(act, pid, tab, t, by)
-    if evolve(cfg, state, t, action):
-        save_state(state)
+
+def cmd_signal(cfg, args):
+    """Records one activity signal locally and returns: no network, no provider, a short bounded lock wait. When the
+    lock cannot be had the signal waits in a spool for the next process that holds it."""
+    ev = build_event(cfg, args)
+    try:
+        with state_lock(timeout=0.3):
+            run_events(cfg, load_state(), live=ev)
+    except Busy:
+        if ev["kind"] in WORK_KINDS + ("exit",):
+            spool_signal(ev)
     return 0
 
 
@@ -789,8 +989,11 @@ def print_activity(cfg, state):
     iv, p = act.get("interval"), act.get("pending")
     if iv:
         print("open: %s since %s, last work %s" % (label(cfg, iv["project_id"]), hms(iv["start"]), hms(iv["last"])))
+        print("note: an agent prompt hook is not proof of a human; a scheduled or looped prompt in the selected tab "
+              "can keep an interval open until the idle limit")
     if p:
-        print("pending switch: %s since %s, last work %s" % (label(cfg, p["project_id"]), hms(p["first"]), hms(p["last"])))
+        print("pending switch: %s since %s, last work %s%s" % (label(cfg, p["project_id"]), hms(p["xfirst"]), hms(p["last"]),
+                                                              "" if proven(p) else " (one action so far: zero hours)"))
     for c in act.get("closed", [])[-10:]:
         print("closed: %s %s-%s %ds (%s)" % (label(cfg, c["project_id"]), hms(c["start"]), hms(c["end"]),
                                               int((at(c["end"]) - at(c["start"])).total_seconds()), clean(c["reason"])))
@@ -801,8 +1004,10 @@ def print_activity(cfg, state):
         print("candidates: %d with zero confirmed hours; latest: %s" % (len(cands), clean(cands[-1]["reason"])))
         print("limitation: origin uncertain; only a human action in the selected tab counts")
     focus = act.get("focus")
-    print("focusbreaks: %s" % ("unreadable (ignored)" if act.get("focus_unreadable")
+    print("focusbreaks: %s" % ("unreadable (actions are candidates only)" if act.get("focus_unreadable")
                                else clean(focus["phase"]) if focus else "unavailable (app closed)"))
+    if lost_count():
+        print("signals not recorded: %d (corrupt state or map, or a removed directory)" % lost_count())
 
 
 # ------------------------------------------------------------------ hooks
@@ -812,18 +1017,17 @@ def hook_command(source):
     return HOOK_PREFIX + '%s --kind prompt >/dev/null 2>&1 || true' % source
 
 
-def merge_hooks(path, source, apply):
-    """Adds track's UserPromptSubmit entry to a client hooks file, keeping everything else byte-for-byte in meaning
-    and in order. Returns a one-line report."""
+def plan_hooks(path, source):
+    """Reads and validates one client hooks file without changing anything."""
     if os.path.islink(path):
         raise Fail("%s is a symlink; edit the real file" % path)
     try:
-        with open(path) as fh:
-            data = json.load(fh)
-        mode = os.stat(path).st_mode & 0o777
+        with open(path, "rb") as fh:
+            raw = fh.read()
+        data, mode = json.loads(raw), os.stat(path).st_mode & 0o777
     except FileNotFoundError:
-        data, mode = {}, 0o600
-    except (OSError, ValueError):
+        raw, data, mode = None, {}, 0o600
+    except (OSError, ValueError, RecursionError):
         raise Fail("%s is unreadable or not valid JSON; nothing was changed" % path)
     hooks = data.get("hooks", {}) if isinstance(data, dict) else None
     groups = hooks.get("UserPromptSubmit", []) if isinstance(hooks, dict) else None
@@ -831,16 +1035,36 @@ def merge_hooks(path, source, apply):
         raise Fail("%s has an unexpected hooks shape; nothing was changed" % path)
     present = any(isinstance(h, dict) and str(h.get("command", "")).startswith(HOOK_PREFIX)
                   for g in groups if isinstance(g, dict) and isinstance(g.get("hooks"), list) for h in g["hooks"])
-    if present:
-        return "%s: UserPromptSubmit already present" % path
-    if not apply:
-        return "%s: would add a UserPromptSubmit hook (%s)" % (path, hook_command(source))
+    return {"path": path, "source": source, "raw": raw, "data": data, "mode": mode, "present": present}
+
+
+def read_bytes(path):
+    try:
+        with open(path, "rb") as fh:
+            return fh.read()
+    except FileNotFoundError:
+        return None
+
+
+def write_hooks(plan):
+    """Adds track's UserPromptSubmit entry. The file is re-serialized (two-space JSON): entries and key order are
+    kept, bytes and whitespace are not. A private backup comes first; the file is re-read just before the atomic
+    replace and the write is abandoned if it changed meanwhile."""
+    path, raw, data = plan["path"], plan["raw"], plan["data"]
     data.setdefault("hooks", {}).setdefault("UserPromptSubmit", []).append(
-        {"hooks": [{"type": "command", "command": hook_command(source), "timeout": 5}]})
+        {"hooks": [{"type": "command", "command": hook_command(plan["source"]), "timeout": 5}]})
     directory = os.path.dirname(path)
     os.makedirs(directory, exist_ok=True)
-    if os.path.exists(path):
-        shutil.copy2(path, "%s.track-backup-%s" % (path, now().strftime("%Y%m%dT%H%M%SZ")))
+    if raw is not None:
+        backup = "%s.track-backup-%s" % (path, now().strftime("%Y%m%dT%H%M%SZ"))
+        try:
+            fd = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        except OSError:
+            raise Fail("cannot create the backup %s (it exists or is a link); nothing was changed" % backup)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(raw)
+            fh.flush()
+            os.fsync(fh.fileno())
     fd, tmp = tempfile.mkstemp(dir=directory, prefix=".track-hooks-")
     try:
         with os.fdopen(fd, "w") as fh:
@@ -848,18 +1072,26 @@ def merge_hooks(path, source, apply):
             fh.write("\n")
             fh.flush()
             os.fsync(fh.fileno())
-        os.chmod(tmp, mode)
+        os.chmod(tmp, plan["mode"])
+        if read_bytes(path) != raw:
+            raise Fail("%s changed while it was being edited; nothing was replaced" % path)
         os.replace(tmp, path)
     except BaseException:
         with contextlib.suppress(OSError):
             os.unlink(tmp)
         raise
-    return "%s: added a UserPromptSubmit hook" % path
 
 
 def cmd_setup_hooks(args):
-    for source, rel in HOOK_FILES:
-        print(merge_hooks(os.path.join(home(), rel), source, args.apply))
+    plans = [plan_hooks(os.path.join(home(), rel), source) for source, rel in HOOK_FILES]  # validate both first
+    for plan in plans:
+        if plan["present"]:
+            print("%s: UserPromptSubmit already present" % plan["path"])
+        elif args.apply:
+            write_hooks(plan)
+            print("%s: added a UserPromptSubmit hook" % plan["path"])
+        else:
+            print("%s: would add a UserPromptSubmit hook (%s)" % (plan["path"], hook_command(plan["source"])))
     print("zsh hooks: sourced from ~/.track-hooks.zsh by ~/.zshrc (Stow package zsh)")
     if not args.apply:
         print("preview only; run 'track setup --hooks --apply' to write")
@@ -877,8 +1109,7 @@ def cmd_status(cfg, args):
     print("mode: %s" % ("writing" if writing(cfg) else "observation"))
     with state_lock():  # local part only: the lock is released before any network call
         state = load_state()
-        if evolve(cfg, state, now()):
-            save_state(state)
+        run_events(cfg, state, final=(now(), None))
     print_activity(cfg, state)
     if state.get("manual_pause"):
         try:
@@ -948,7 +1179,7 @@ def cmd_pause(cfg, args):
     stop_owned(cfg, prov, cur)
     if writing(cfg):
         state.pop("cli_timer", None)
-        state["manual_pause"] = {"project_id": cur.get("project_id"), "paused_at": utc(now())}
+        state["manual_pause"] = {"project_id": cur.get("project_id"), "paused_at": utc(provider_now())}
         save_state(state)
         print("paused; the elapsed period is kept in the stopped entry")
     return 0
@@ -987,7 +1218,7 @@ def cmd_switch(cfg, args):
             try:
                 begin(cfg, prov, state, entry)
             except Fail as err:
-                state["manual_pause"] = {"project_id": cur.get("project_id"), "paused_at": utc(now())}
+                state["manual_pause"] = {"project_id": cur.get("project_id"), "paused_at": utc(provider_now())}
                 save_state(state)
                 raise Fail("the old timer was stopped and the new one was not started (%s); "
                            "the pause is recorded, use track resume or track start" % err)
@@ -1002,7 +1233,7 @@ def cmd_add(cfg, args):
     seconds = int((stop - start).total_seconds())
     if seconds <= 0 or start.microsecond or stop.microsecond:
         raise Fail("stop must be after start, in whole seconds")
-    if stop > now():
+    if stop > provider_now():
         raise Fail("stop is in the future")
     day = timedelta(days=1)
     window = "?start_date=%s&end_date=%s" % (
@@ -1298,9 +1529,13 @@ def main(argv):
         if args.cmd == "setup" and args.hooks:
             return cmd_setup_hooks(args)  # needs no map and no provider
         if args.cmd == "signal":
-            args.payload = read_payload(args)  # read before the lock, so a slow writer never holds it
-            with state_lock(timeout=2):
+            try:
+                args.payload = read_payload(args)  # read before the lock, so a slow writer never holds it
                 return cmd_signal(load_config(), args)
+            except (Fail, OSError, ValueError) as err:
+                note_lost()  # corrupt state or map, a removed directory: counted, shown by track status
+                print("track: signal not recorded (%s)" % err, file=sys.stderr)
+                return 1
         cfg = load_config()
         if args.cmd in MUTATING:
             with state_lock():

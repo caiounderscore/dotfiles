@@ -6,6 +6,7 @@
 # shellcheck disable=SC2030,SC2031,SC2012,SC2010,SC2016
 # (the concurrency test runs two commands in subshells with their own OUT and ERR)
 set -Eeuo pipefail
+export TRACK_TEST=1  # synthetic clock, tab, foreground and FocusBreaks directory are honored only in test mode
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 readonly SCRIPT_DIR
@@ -253,6 +254,7 @@ run_in() {
   # TRACK_NOW_T, TRACK_TAB_T and TRACK_FOREGROUND_T inject the clock, the tab and the platform's foreground metadata;
   # FocusBreaks is read from a directory that does not exist unless a test points FOCUS_DIR at the real coordinator's.
   (cd -- "$dir" && HOME="$TEST_HOME" PATH="$STUBS:$PATH" TRACK_API_BASE="${TRACK_API_BASE_OVERRIDE:-$SIM_URL/api/v9}" \
+    TRACK_TEST="${TRACK_TEST_T-$TRACK_TEST}" TRACK_TTY="${TRACK_TTY_T:-}" \
     TRACK_NOW="${TRACK_NOW_T:-}" TRACK_TAB="${TRACK_TAB_T:-}" TRACK_FOREGROUND="${TRACK_FOREGROUND_T:-}" \
     TRACK_FOCUSBREAKS_DIR="${FOCUS_DIR:-$TEST_ROOT_REAL/no-focusbreaks}" \
     FAKE_SECURITY_LOG="$SECURITY_LOG" FAKE_TOKEN_FILE="$TOKEN_FILE" track "$@") >"$OUT" 2>"$ERR" || RC=$?
@@ -1080,8 +1082,12 @@ sig() {
   local fg="${FG_JSON:-$(jq -nc --arg t "$4" '{status: "ok", tab: $t}')}"
   TRACK_NOW_T="$(tstamp "$1")" TRACK_TAB_T="$4" TRACK_FOREGROUND_T="$fg" \
     run_in "${SIG_DIR:-$P/padoque}" signal --source "$2" --kind "$3" <"${SIG_STDIN:-/dev/null}"
+  [[ $RC -ne 0 ]] || check_invariants
 }
-status_at() { TRACK_NOW_T="$(tstamp "$1")" run_in "${SIG_DIR:-$P/padoque}" status; }
+status_at() {
+  TRACK_NOW_T="$(tstamp "$1")" run_in "${SIG_DIR:-$P/padoque}" status
+  [[ $RC -ne 0 ]] || check_invariants
+}
 state_q() { jq -cS "$1" "$STATE_FILE"; }
 state_sum() { shasum <"$STATE_FILE"; }
 request_count() { wc -l <"$REQUEST_LOG" | tr -d ' '; }
@@ -1133,23 +1139,24 @@ test_a04_only_a_foreground_human_action_opens_one_interval() {
   assert_eq 0 "$RC" "status exit"
   assert_in "$OUT" "origin uncertain" "status explains the limitation"
   assert_in "$OUT" "zero confirmed hours" "status says the candidate yields no hours"
+  assert_in "$OUT" "not proof of a human" "status states the known limit of prompt hooks"
   assert_eq 0 "$(mutations)" "zero provider mutations"
   assert_markers_absent
   unset SIG_DIR SIG_STDIN
 }
 
 test_zsh_hooks_never_forward_the_command_line_and_never_block() {
-  local bin="$TEST_ROOT_REAL/hookbin" log="$TEST_ROOT_REAL/hook.log" started elapsed
-  mkdir -p "$bin"
-  cat >"$bin/track" <<'EOF'
+  local home="$TEST_ROOT_REAL/hooks-home" log="$TEST_ROOT_REAL/hook.log" started elapsed
+  mkdir -p "$home/.local/bin"
+  cat >"$home/.local/bin/track" <<'EOF'
 #!/usr/bin/env bash
 printf 'argv:%s\n' "$*" >>"$HOOK_LOG"
 sleep "${HOOK_STUB_SLEEP:-0}"
 EOF
-  chmod +x "$bin/track"
+  chmod +x "$home/.local/bin/track"
   : >"$log"
   started=$(date +%s)
-  HOOK_LOG="$log" HOOK_STUB_SLEEP=3 PATH="$bin:$PATH" zsh -f -i -c \
+  HOME="$home" HOOK_LOG="$log" HOOK_STUB_SLEEP=3 zsh -f -i -c \
     "source '$HOOK_FILE'; _track_preexec '$MARK_COMMAND --secret-flag'" >"$OUT" 2>"$ERR" </dev/null || fail "hook shell failed"
   elapsed=$(($(date +%s) - started))
   [[ $elapsed -le 2 ]] || fail "the hook delayed the prompt for ${elapsed}s"
@@ -1199,11 +1206,13 @@ test_a05_return_to_a_is_one_uncertain_window_not_a_switch() {
   SIG_DIR="$P/bladecp" sig 09:05:00 zsh command "$tb"
   SIG_DIR="$P/bladecp" sig 09:08:00 zsh command "$tb"
   sig 09:12:00 zsh command "$ta"
-  assert_eq 22 "$(state_q .activity.interval.project_id)" "A continues"
-  assert_eq '[["2026-12-03T12:05:00Z","2026-12-03T12:12:00Z","alternation"]]' \
-    "$(state_q '[.activity.uncertain[] | [.start, .end, .reason]]')" "A to B to A leaves one window for review"
-  no_interval && fail "A is still open"
-  assert_eq null "$(state_q '.activity.closed // null')" "nothing is closed or split on a guess"
+  sig 09:20:00 zsh command "$ta"
+  sig 09:21:00 zsh exit "$ta"
+  assert_eq '[[22,"2026-12-03T12:00:00Z","2026-12-03T12:05:00Z","alternation"],[22,"2026-12-03T12:12:00Z","2026-12-03T12:20:00Z","exit"]]' \
+    "$(state_q '[.activity.closed[] | [.project_id, .start, .end, .reason]]')" "A is split at the first alternation"
+  assert_eq '[["2026-12-03T12:05:00Z","2026-12-03T12:12:00Z","alternation",22,[23]]]' \
+    "$(state_q '[.activity.uncertain[] | [.start, .end, .reason, .project_id, .other_project_ids]]')" "one window names A and B"
+  no_interval || fail "the block is closed"
 }
 
 test_idle_cuts_at_the_last_proven_work_and_flags_the_gap() {
@@ -1228,7 +1237,7 @@ test_idle_cuts_at_the_last_proven_work_and_flags_the_gap() {
 }
 
 test_a08_other_tab_and_response_end_keep_the_interval_and_recovery_ends_at_last_work() {
-  local t1=/dev/ttys011 t2=/dev/ttys012 scenario
+  local t1=/dev/ttys011 t2=/dev/ttys012 scenario holder before_requests reason
   reset_sim
   write_config false
   sig 15:00:00 zsh command "$t1"; sig 15:04:00 zsh command "$t2"
@@ -1241,27 +1250,36 @@ test_a08_other_tab_and_response_end_keep_the_interval_and_recovery_ends_at_last_
   for scenario in exit sleep crash; do
     reset_sim
     write_config false
-    sig 15:00:00 zsh command "$t1"; sig 15:06:00 zsh command "$t1"; sig 15:12:00 zsh command "$t1"
+    reason=idle
     case "$scenario" in
-      exit) sig 15:30:00 zsh exit "$t1" ;;
-      sleep) : ;;  # no event reaches the CLI while the Mac sleeps without network
-      crash)
-        python3 -c 'import fcntl, os, sys, time
+      exit)  # the last attended tab goes away
+        sig 15:00:00 zsh command "$t1"; sig 15:06:00 zsh command "$t1"; sig 15:12:00 zsh command "$t1"
+        sig 15:15:00 zsh exit "$t1"
+        reason="exit" ;;
+      sleep)  # the Mac sleeps: the wall clock jumps and no signal arrives; the next look settles it
+        sig 15:00:00 zsh command "$t1"; sig 15:06:00 zsh command "$t1"; sig 15:12:00 zsh command "$t1"
+        status_at 15:13:00
+        no_interval && fail "sleep: closed before the idle limit"
+        status_at 15:59:00
+        no_interval || fail "sleep: the jump was not settled" ;;
+      crash)  # the observer died: the state keeps an open interval and nobody closed it cleanly
+        write_state "$(jq -nc '{activity: {interval: {project_id: 22, start: "2026-12-03T18:00:00Z", last: "2026-12-03T18:12:00Z",
+          tabs: ["/dev/ttys011"], by: {source: "zsh", kind: "command"}}}}')"
+        python3 -I -c 'import fcntl, os, sys, time
 fd = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR, 0o600)
 fcntl.flock(fd, fcntl.LOCK_EX)
 print("held", flush=True)
 time.sleep(60)' "$(dirname -- "$STATE_FILE")/lock" >"$TEST_ROOT_REAL/held" &
-        local holder=$!
+        holder=$!
         for _ in $(seq 50); do [[ -s "$TEST_ROOT_REAL/held" ]] && break; sleep 0.1; done
         kill -9 "$holder"
-        wait "$holder" 2>/dev/null || true
-        ;;
+        wait "$holder" 2>/dev/null || true ;;
     esac
-    local before_requests
     before_requests=$(request_count)
     sig 16:00:00 zsh command "$t1"
     assert_eq 0 "$RC" "$scenario: the first action after the gap"
-    assert_eq '[["2026-12-03T18:00:00Z","2026-12-03T18:12:00Z"]]' "$(state_q '[.activity.closed[] | [.start, .end]]')" "$scenario: the proven interval ends at 15:12"
+    assert_eq "[[\"2026-12-03T18:00:00Z\",\"2026-12-03T18:12:00Z\",\"$reason\"]]" "$(state_q '[.activity.closed[] | [.start, .end, .reason]]')" \
+      "$scenario: the proven interval ends at 15:12"
     assert_eq '"2026-12-03T19:00:00Z"' "$(state_q .activity.interval.start)" "$scenario: a new interval opens at 16:00"
     assert_eq '[["2026-12-03T18:12:00Z","2026-12-03T19:00:00Z"]]' "$(state_q '[.activity.uncertain[] | [.start, .end]]')" \
       "$scenario: the gap is recorded with its real window, with zero automatic minutes"
@@ -1482,6 +1500,337 @@ test_setup_hooks_previews_then_merges_idempotently() {
   assert_eq '{broken' "$(<"$cl")" "the broken file is left as it was"
 }
 
+# ---------------------------------------------------------------- review fixes (ticket 03)
+
+# Confirmed time never overlaps other confirmed time or an uncertain window, never has end <= start, and never
+# sums to more than the wall-clock span. A zero-length open interval (one action) and a zero-length window are points.
+check_invariants() {
+  [[ -f "$STATE_FILE" ]] || return 0
+  python3 -I - "$STATE_FILE" <<'PY' || fail "activity invariants broken"
+import json, sys
+from datetime import datetime
+def t(x): return datetime.fromisoformat(x.replace("Z", "+00:00"))
+act = json.load(open(sys.argv[1])).get("activity") or {}
+conf = [(t(c["start"]), t(c["end"]), "closed") for c in act.get("closed", [])]
+if act.get("interval"):
+    conf.append((t(act["interval"]["start"]), t(act["interval"]["last"]), "open"))
+unc = [(t(u["start"]), t(u["end"])) for u in act.get("uncertain", [])]
+def over(a, b): return a[0] < b[1] and b[0] < a[1]
+for a in conf:
+    assert a[1] > a[0] or a[2] == "open", ("end <= start", a)
+for i, a in enumerate(conf):
+    for b in conf[i + 1:]:
+        assert not over(a, b), ("confirmed overlap", a, b)
+    for w in unc:
+        assert w[1] >= w[0], ("negative window", w)
+        assert w[1] == w[0] or not over(a, w), ("confirmed inside an uncertain window", a, w)
+if conf:
+    span = max(c[1] for c in conf) - min(c[0] for c in conf)
+    assert sum(((c[1] - c[0]) for c in conf), type(span)()) <= span, "sum exceeds the span"
+PY
+}
+
+test_review1_single_visits_earn_nothing() {
+  local t1=/dev/ttys021 t2=/dev/ttys022 t3=/dev/ttys023
+  reset_sim
+  write_config false
+  sig 09:00:00 zsh command "$t1"; sig 09:05:00 zsh command "$t1"
+  SIG_DIR="$P/bladecp" sig 09:10:00 zsh command "$t2"
+  SIG_DIR="$P/opsteam/superlogica" sig 09:14:00 zsh command "$t3"
+  sig 09:18:00 zsh command "$t1"
+  assert_eq '[[22,"2026-12-03T12:00:00Z","2026-12-03T12:10:00Z"]]' "$(state_q '[.activity.closed[] | [.project_id, .start, .end]]')" \
+    "single visits to B and C are billed to nobody"
+  assert_eq '[["2026-12-03T12:10:00Z","2026-12-03T12:18:00Z","alternation"]]' "$(state_q '[.activity.uncertain[] | [.start, .end, .reason]]')" \
+    "their span is one window"
+  assert_eq '"2026-12-03T12:18:00Z"' "$(state_q .activity.interval.start)" "A continues after the window"
+
+  # A single visit to B, then idle: A keeps only its own last action.
+  reset_sim
+  sig 09:00:00 zsh command "$t1"; sig 09:05:00 zsh command "$t1"
+  SIG_DIR="$P/bladecp" sig 09:10:00 zsh command "$t2"
+  status_at 09:25:00
+  assert_eq '[[22,"2026-12-03T12:00:00Z","2026-12-03T12:05:00Z"]]' "$(state_q '[.activity.closed[] | [.project_id, .start, .end]]')" \
+    "A does not gain the minutes after its own last action (idle)"
+  assert_eq '[["2026-12-03T12:05:00Z","2026-12-03T12:10:00Z"]]' "$(state_q '[.activity.uncertain[] | [.start, .end]]')" "the unproven visit is a window"
+
+  # ... or exit.
+  reset_sim
+  sig 09:00:00 zsh command "$t1"; sig 09:05:00 zsh command "$t1"
+  SIG_DIR="$P/bladecp" sig 09:10:00 zsh command "$t2"
+  sig 09:11:00 zsh exit "$t1"
+  assert_eq '[[22,"2026-12-03T12:00:00Z","2026-12-03T12:05:00Z"]]' "$(state_q '[.activity.closed[] | [.project_id, .start, .end]]')" \
+    "A does not gain the minutes after its own last action (exit)"
+  assert_eq 0 "$(mutations)" "zero provider mutations"
+}
+
+test_review4_a_clock_going_backwards_makes_one_window() {
+  local tab=/dev/ttys031
+  reset_sim
+  write_config false
+  sig 09:00:00 zsh command "$tab"; sig 09:05:00 zsh command "$tab"
+  sig 09:06:00 zsh exit "$tab"
+  sig 08:50:00 zsh command "$tab"; sig 08:55:00 zsh command "$tab"
+  assert_eq '[["2026-12-03T11:50:00Z","2026-12-03T11:55:00Z","clock"]]' "$(state_q '[.activity.uncertain[] | [.start, .end, .reason]]')" \
+    "one window with the real bounds of the early signals"
+  assert_eq '[[22,"2026-12-03T12:00:00Z","2026-12-03T12:05:00Z"]]' "$(state_q '[.activity.closed[] | [.project_id, .start, .end]]')" "no overlapping interval"
+  no_interval || fail "an early signal opened an interval"
+  sig 09:30:00 zsh command "$tab"
+  assert_eq '"2026-12-03T12:30:00Z"' "$(state_q .activity.interval.start)" "work resumes at 09:30"
+
+  reset_sim
+  sig 09:00:00 zsh command "$tab"; sig 09:05:00 zsh command "$tab"
+  sig 08:50:00 zsh command "$tab"
+  assert_eq '"2026-12-03T12:05:00Z"' "$(state_q .activity.interval.last)" "an open interval is kept, never dropped silently"
+  assert_eq 1 "$(state_q '[.activity.uncertain[] | select(.reason == "clock")] | length')" "and the early signal is flagged"
+}
+
+# alive_variant NAME: damages the recovery file of a live coordinator.
+damage_recovery() {
+  case "$1" in
+    partial) head -c 40 "$FOCUS_STATE" >"$FOCUS_STATE.new" && mv "$FOCUS_STATE.new" "$FOCUS_STATE" && chmod 600 "$FOCUS_STATE" ;;
+    mode) chmod 644 "$FOCUS_STATE" ;;
+    schema) jq -c '.schemaVersion = 2' "$FOCUS_STATE" >"$FOCUS_STATE.new" && mv "$FOCUS_STATE.new" "$FOCUS_STATE" && chmod 600 "$FOCUS_STATE" ;;
+    snapshot) jq -c '.coordinator.snapshot = []' "$FOCUS_STATE" >"$FOCUS_STATE.new" && mv "$FOCUS_STATE.new" "$FOCUS_STATE" && chmod 600 "$FOCUS_STATE" ;;
+    deep) python3 -I -c 'import sys; sys.stdout.write("[" * 200000)' >"$FOCUS_STATE.new" && mv "$FOCUS_STATE.new" "$FOCUS_STATE" && chmod 600 "$FOCUS_STATE" ;;
+  esac
+}
+
+test_review5_6_an_untrustworthy_recovery_file_fails_closed() {
+  focus_build || return 0
+  local variant
+  for variant in partial mode schema snapshot deep; do
+    reset_sim
+    write_config false
+    focus_up "bad-$variant"
+    focus clock "$(tstamp 14:00:00)"; focus configure; focus cmd start
+    fstatus 14:00:00
+    fsig 14:01:00; fsig 14:05:00
+    damage_recovery "$variant"
+    fstatus 14:06:00
+    assert_eq 0 "$RC" "$variant: status survives"
+    assert_not_in "$ERR" "Traceback" "$variant: no traceback from status"
+    fsig 14:08:00
+    assert_eq 0 "$RC" "$variant: signal survives"
+    assert_not_in "$ERR" "Traceback" "$variant: no traceback from signal"
+    assert_eq '[["2026-12-03T17:05:00Z","focus-unreadable"]]' "$(state_q '[.activity.uncertain[] | [.start, .reason]]')" "$variant: the span is flagged once"
+    assert_eq '[[21,"2026-12-03T17:01:00Z","2026-12-03T17:05:00Z"]]' "$(state_q '[.activity.closed[] | [.project_id, .start, .end]]')" "$variant: only the proven part is kept"
+    no_interval || fail "$variant: an action was confirmed while the recovery file could not be trusted"
+    assert_eq 'true' "$(state_q '[.activity.candidates[] | .reason == "focus-unreadable"] | any')" "$variant: actions are candidates"
+    fstatus 14:09:00
+    assert_in "$OUT" "focusbreaks: unreadable" "$variant: status says so"
+    assert_eq 1 "$(state_q '.activity.uncertain | length')" "$variant: still flagged once"
+    focus_down
+    FOCUS_DIR=""
+  done
+}
+
+test_review7_the_liveness_probe_never_takes_the_coordinator_lock() {
+  focus_build || return 0
+  reset_sim
+  focus_up probe
+  focus clock "$(tstamp 14:00:00)"; focus configure; focus cmd start
+  cat >"$TEST_ROOT_REAL/probe.py" <<'PY'
+import fcntl, importlib.machinery, importlib.util, os, sys
+from datetime import datetime, timezone
+os.environ.update(TRACK_TEST="1", TRACK_FOCUSBREAKS_DIR=sys.argv[2])
+loader = importlib.machinery.SourceFileLoader("track_cli", sys.argv[1])
+mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("track_cli", loader))
+loader.exec_module(mod)
+def boom(*a, **k): raise AssertionError("flock called: the coordinator lock must never be taken")
+mod.fcntl.flock = boom
+sample = mod.read_focus({}, datetime(2026, 12, 3, 17, 0, tzinfo=timezone.utc))
+print(sample["phase"] if sample else "none")
+PY
+  python3 -B -I "$TEST_ROOT_REAL/probe.py" "$TRACK_SOURCE" "$FOCUS_DIR" >"$OUT" 2>"$ERR" || fail "probe took a lock or failed: $(<"$ERR")"
+  assert_eq working "$(<"$OUT")" "a live coordinator is seen without any flock call"
+  focus_down
+  python3 -B -I "$TEST_ROOT_REAL/probe.py" "$TRACK_SOURCE" "$FOCUS_DIR" >"$OUT" 2>"$ERR" || fail "probe failed: $(<"$ERR")"
+  assert_eq none "$(<"$OUT")" "a stopped coordinator is seen as closed"
+  FOCUS_DIR=""
+}
+
+test_review8_a_first_sample_with_an_open_interval_is_flagged_once() {
+  focus_build || return 0
+  reset_sim
+  write_config false
+  fsig 14:00:00; fsig 14:04:00  # the app is not running yet
+  focus_up first
+  focus clock "$(tstamp 14:00:00)"; focus configure; focus cmd start
+  fstatus 14:05:00
+  assert_eq '[["2026-12-03T17:04:00Z","focus-lost"]]' "$(state_q '[.activity.uncertain[] | [.start, .reason]]')" "a first sample, even working, flags the span"
+  fstatus 14:05:30
+  assert_eq 1 "$(state_q '.activity.uncertain | length')" "once"
+  assert_eq 240 "$(state_q '.activity.closed[0] | (.end | fromdate) - (.start | fromdate)')" "only the proven 240 seconds"
+  focus_down
+  FOCUS_DIR=""
+}
+
+test_review9_overrides_need_test_mode_and_the_provider_clock_is_real() {
+  reset_sim
+  write_config true
+  local tab=/dev/ttys041 year
+  year=$(date -u +%Y)
+  # No test mode: the clock, the tab and the foreground override are ignored; the default Mac path confirms nothing.
+  TRACK_TEST_T="" TRACK_NOW_T="2020-01-01T00:00:00Z" TRACK_TAB_T="$tab" TRACK_TTY_T="$tab" \
+    TRACK_FOREGROUND_T="$(jq -nc --arg t "$tab" '{status: "ok", tab: $t}')" run_in "$P/padoque" signal --source zsh --kind command
+  assert_eq 0 "$RC" "signal exit"
+  no_interval || fail "an override confirmed work outside test mode"
+  assert_eq '["foreground unmapped"]' "$(state_q '[.activity.candidates[].reason]')" "the real-Mac default: every action is a candidate"
+  assert_eq false "$(state_q '.activity.candidates[0].at | startswith("2020")')" "the clock override is ignored"
+  assert_eq null "$(state_q '.activity.closed // null')" "zero confirmed time"
+  TRACK_TEST_T="" run_in "$P/padoque" status
+  assert_in "$OUT" "origin uncertain" "status explains the limitation on a real Mac"
+
+  # The provider-facing paths never use a forged clock.
+  reset_sim
+  TRACK_TEST_T="" TRACK_NOW_T="2020-01-01T00:00:00Z" run_in "$P/padoque" start
+  assert_eq 0 "$RC" "start exit"
+  assert_eq "$year" "$(jq -s -r '[.[] | select(.method == "POST")][0].body.start[0:4]' "$REQUEST_LOG")" "a start is stamped with the real clock"
+  TRACK_TEST_T="" TRACK_NOW_T="2099-01-01T00:00:00Z" run_in "$P/padoque" add --project "Data Consulting" \
+    --start 2030-01-01T10:00:00-03:00 --stop 2030-01-01T11:00:00-03:00
+  assert_eq 1 "$RC" "a forged clock cannot make a future entry acceptable"
+  cat >"$TEST_ROOT_REAL/clock.py" <<'PY'
+import importlib.machinery, importlib.util, os, sys
+os.environ.update(TRACK_TEST="1", TRACK_NOW="2020-01-01T00:00:00Z")
+loader = importlib.machinery.SourceFileLoader("track_cli", sys.argv[1])
+mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("track_cli", loader))
+loader.exec_module(mod)
+os.environ.pop("TRACK_API_BASE", None)
+print(mod.provider_now().year, end=" ")
+os.environ["TRACK_API_BASE"] = "http://127.0.0.1:1/api/v9"
+print(mod.provider_now().year)
+PY
+  assert_eq "$year 2020" "$(python3 -B -I "$TEST_ROOT_REAL/clock.py" "$TRACK_SOURCE")" "even in test mode only a loopback provider sees the synthetic clock"
+}
+
+test_review10_a_busy_lock_spools_the_signal_and_the_next_process_merges_it() {
+  local t1=/dev/ttys051 t2=/dev/ttys052 holder spool="$TEST_HOME/.agents/state/track/spool"
+  reset_sim
+  write_config false
+  rm -f "$spool" "$spool".merging.* "$TEST_HOME/.agents/state/track/lost"
+  sig 09:00:00 zsh command "$t1"
+  python3 -I -c 'import fcntl, os, sys, time
+fd = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR, 0o600)
+fcntl.flock(fd, fcntl.LOCK_EX)
+print("held", flush=True)
+time.sleep(30)' "$(dirname -- "$STATE_FILE")/lock" >"$TEST_ROOT_REAL/held" &
+  holder=$!
+  for _ in $(seq 50); do [[ -s "$TEST_ROOT_REAL/held" ]] && break; sleep 0.1; done
+  local before
+  before=$(state_sum)
+  SIG_DIR="$P/bladecp" sig 09:05:00 zsh command "$t2"
+  assert_eq 0 "$RC" "a busy lock does not fail the hook"
+  SIG_DIR="$P/bladecp" sig 09:07:00 zsh command "$t2"
+  assert_eq 0 "$RC" "second busy signal"
+  kill -9 "$holder"
+  wait "$holder" 2>/dev/null || true
+  assert_eq "$before" "$(state_sum)" "state is untouched while the lock is held"
+  assert_eq 2 "$(wc -l <"$spool" | tr -d ' ')" "both signals wait in the spool"
+  assert_eq 600 "$(python3 -c 'import os, sys; print(format(os.stat(sys.argv[1]).st_mode & 0o777, "o"))' "$spool")" "spool mode"
+  assert_eq '["id","kind","pid","session","source","t","tab"]' "$(jq -sc '[.[0] | keys[] | select(. != "doubt")]' "$spool")" "a line holds only metadata"
+  SIG_DIR="$P/bladecp" sig 09:08:00 zsh command "$t2"
+  assert_eq '"2026-12-03T12:05:00Z"' "$(state_q .activity.pending.first)" "the merge restores the real switch time"
+  [[ ! -e "$spool" ]] || fail "the spool is consumed"
+  TRACK_NOW_T="$(tstamp 09:10:00)" run_in "$P/padoque" pause
+  assert_eq '[[22,"2026-12-03T12:00:00Z","2026-12-03T12:05:00Z"],[23,"2026-12-03T12:05:00Z","2026-12-03T12:10:00Z"]]' \
+    "$(state_q '[.activity.closed[] | [.project_id, .start, .end]]')" "A is not over-billed past 09:05"
+
+  # Signals that cannot be recorded at all are counted and shown.
+  write_state '{broken'
+  sig 09:20:00 zsh command "$t1"
+  assert_eq 1 "$RC" "corrupt state: the signal reports failure"
+  write_state '{}'
+  local gone="$TEST_ROOT_REAL/gone"
+  mkdir -p "$gone"
+  (cd -- "$gone" && rmdir "$gone" && HOME="$TEST_HOME" PATH="$STUBS:$PATH" TRACK_TEST=1 TRACK_NOW="$(tstamp 09:21:00)" TRACK_TAB="$t1" track signal --source zsh --kind command) \
+    >"$OUT" 2>"$ERR" || true
+  status_at 09:22:00
+  assert_in "$OUT" "signals not recorded: 2" "status counts what could not be recorded"
+}
+
+test_review10_the_project_is_resolved_before_the_lock_is_taken() {
+  reset_sim
+  write_config false
+  local wt="$TEST_HOME/workspaces/probe/wt" log="$TEST_ROOT_REAL/git-probe.log"
+  mkdir -p "$TEST_HOME/workspaces/probe"
+  git -C "$P/opsteam/superlogica" worktree add -q -b probe "$wt" 2>/dev/null || true
+  : >"$log"
+  cat >"$STUBS/git" <<'PY'
+#!/usr/bin/env python3
+import fcntl, os, sys
+fd = os.open(os.path.join(os.environ["HOME"], ".agents/state/track/lock"), os.O_CREAT | os.O_RDWR, 0o600)
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    state = "free"
+except OSError:
+    state = "held"
+open(os.environ["GIT_PROBE_LOG"], "a").write(state + "\n")
+os.close(fd)
+os.execv("/usr/bin/git", ["git"] + sys.argv[1:])
+PY
+  chmod +x "$STUBS/git"
+  GIT_PROBE_LOG="$log" SIG_DIR="$wt" sig 09:00:00 zsh command /dev/ttys061
+  rm -f "$STUBS/git"
+  assert_in "$log" "free" "git ran"
+  assert_not_in "$log" "held" "git never runs while the state lock is held"
+}
+
+test_review11_zsh_hooks_call_only_the_installed_binary() {
+  local home="$TEST_ROOT_REAL/hookhome" onpath="$TEST_ROOT_REAL/pathbin"
+  mkdir -p "$onpath"
+  printf '#!/usr/bin/env bash\nexit 0\n' >"$onpath/track"
+  chmod +x "$onpath/track"
+  mkdir -p "$home"
+  HOME="$home" PATH="$onpath:/usr/bin:/bin" zsh -f -i -c "source '$HOOK_FILE'; print -r -- \${+functions[_track_preexec]}" \
+    >"$OUT" 2>"$ERR" </dev/null || fail "sourcing failed"
+  assert_eq 0 "$(<"$OUT")" "a track on PATH is not enough: only \$HOME/.local/bin/track counts"
+  assert_not_in "$HOOK_FILE" "command track" "no PATH lookup in the hooks file"
+}
+
+test_review12_hook_installer_is_careful_with_files() {
+  reset_sim
+  local cl="$TEST_HOME/.claude/settings.json" cx="$TEST_HOME/.codex/hooks.json" victim="$TEST_ROOT_REAL/victim" before
+  mkdir -p "$TEST_HOME/.claude" "$TEST_HOME/.codex"
+  rm -f "$TEST_HOME"/.claude/settings.json.track-backup-* "$TEST_HOME"/.codex/hooks.json.track-backup-*
+  printf '{"hooks":{}}\n' >"$cl"
+  printf '{broken' >"$cx"
+  before=$(shasum <"$cl")
+  run_in "$TEST_HOME" setup --hooks --apply
+  assert_eq 1 "$RC" "a bad Codex file stops the run"
+  assert_eq "$before" "$(shasum <"$cl")" "and leaves the Claude file untouched"
+  assert_eq 0 "$(ls "$TEST_HOME"/.claude/settings.json.track-backup-* 2>/dev/null | wc -l | tr -d ' ')" "with no backup either"
+
+  printf '{"hooks":{}}\n' >"$cx"
+  printf 'precious\n' >"$victim"
+  ln -s "$victim" "$TEST_HOME/.claude/settings.json.track-backup-20261203T130000Z"
+  TRACK_NOW_T="2026-12-03T10:00:00-03:00" run_in "$TEST_HOME" setup --hooks --apply
+  assert_eq 1 "$RC" "a planted backup link is refused"
+  assert_eq precious "$(<"$victim")" "nothing was written through it"
+  assert_eq "$before" "$(shasum <"$cl")" "the file is unchanged"
+  rm -f "$TEST_HOME/.claude/settings.json.track-backup-20261203T130000Z"
+
+  TRACK_NOW_T="2026-12-03T10:00:00-03:00" run_in "$TEST_HOME" setup --hooks --apply
+  assert_eq 0 "$RC" "apply"
+  assert_eq 600 "$(python3 -c 'import os, sys; print(format(os.stat(sys.argv[1]).st_mode & 0o777, "o"))' "$cl".track-backup-*)" "the backup is private"
+
+  cat >"$TEST_ROOT_REAL/race.py" <<'PY'
+import importlib.machinery, importlib.util, json, os, sys, tempfile
+loader = importlib.machinery.SourceFileLoader("track_cli", sys.argv[1])
+mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("track_cli", loader))
+loader.exec_module(mod)
+path = os.path.join(tempfile.mkdtemp(), "hooks.json")
+open(path, "w").write('{"hooks":{}}\n')
+plan = mod.plan_hooks(path, "claude")
+open(path, "w").write('{"hooks":{},"changed":"meanwhile"}\n')
+try:
+    mod.write_hooks(plan)
+except mod.Fail:
+    print("refused", json.load(open(path)).get("changed"))
+PY
+  assert_eq "refused meanwhile" "$(python3 -B -I "$TEST_ROOT_REAL/race.py" "$TRACK_SOURCE")" "a file that changed during the edit is not replaced"
+  assert_in "$TRACK_SOURCE" "re-serialized" "the docstring says the file is re-serialized"
+}
+
 run_test() {
   CURRENT_TEST="$1"
   TEST_NUMBER=$((TEST_NUMBER + 1))
@@ -1546,5 +1895,15 @@ run_test "A16 a lost revision flags the window" test_a16_a_lost_revision_flags_t
 run_test "A16 closed app keeps the tab usable and the saved state intact" test_a16_closed_app_keeps_the_tab_usable_and_the_saved_state_intact
 run_test "A16 manual timer and on-site visit keep their times" test_a16_manual_timer_and_onsite_visit_keep_their_times
 run_test "setup --hooks previews, then merges only track's entries idempotently with a backup" test_setup_hooks_previews_then_merges_idempotently
+run_test "review 1 single visits to other projects earn nothing" test_review1_single_visits_earn_nothing
+run_test "review 4 a clock going backwards makes one window and no overlap" test_review4_a_clock_going_backwards_makes_one_window
+run_test "review 5-6 an untrustworthy recovery file fails closed and never crashes" test_review5_6_an_untrustworthy_recovery_file_fails_closed
+run_test "review 7 the liveness probe never takes the coordinator lock" test_review7_the_liveness_probe_never_takes_the_coordinator_lock
+run_test "review 8 a first sample with an open interval is flagged once" test_review8_a_first_sample_with_an_open_interval_is_flagged_once
+run_test "review 9 overrides need test mode; the provider clock is real; the real-Mac default confirms nothing" test_review9_overrides_need_test_mode_and_the_provider_clock_is_real
+run_test "review 10 a busy lock spools the signal and the next process merges it; lost signals are counted" test_review10_a_busy_lock_spools_the_signal_and_the_next_process_merges_it
+run_test "review 10 the project is resolved before the lock is taken" test_review10_the_project_is_resolved_before_the_lock_is_taken
+run_test "review 11 zsh hooks call only the installed binary" test_review11_zsh_hooks_call_only_the_installed_binary
+run_test "review 12 the installer validates both files first, keeps private backups and detects a changed file" test_review12_hook_installer_is_careful_with_files
 
 printf '1..%s\n' "$TEST_NUMBER"

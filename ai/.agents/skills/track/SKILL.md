@@ -27,7 +27,7 @@ Activity (local preview, nothing is published):
 - When the origin is uncertain (selected tab unknown, ambiguous, or not the signal's tab) the action is only a candidate with zero confirmed hours, and `track status` says so.
 - A FocusBreaks pause closes the interval at the last proven work; a reminder, a break or a missed revision records an uncertain window once. Entering focus, resuming and skipping yield zero hours; the next human action decides. The coordinator's recovery file is only read; its socket is never queried. With the app closed the tabs still work.
 - A manual timer or an on-site visit (`external` in the local state) suspends all of this.
-- `track status` shows the preview (`open`, `pending switch`, `closed`, `uncertain`, `candidates`, `focusbreaks`). Signals never store a command line, prompt, window title, URL or repository name.
+- `track status` shows the preview (`open`, `pending switch`, `closed`, `uncertain`, `candidates`, `focusbreaks`). Signals never store a command line, prompt, window title, URL or repository name. A signal that finds the state locked waits in a private spool and is merged by the next command; `signals not recorded` counts the ones that could not be saved (corrupt state or map, removed directory). Synthetic clock, tab and foreground overrides work only with `TRACK_TEST=1`.
 
 Rules:
 
