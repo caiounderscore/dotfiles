@@ -1906,4 +1906,116 @@ run_test "review 10 the project is resolved before the lock is taken" test_revie
 run_test "review 11 zsh hooks call only the installed binary" test_review11_zsh_hooks_call_only_the_installed_binary
 run_test "review 12 the installer validates both files first, keeps private backups and detects a changed file" test_review12_hook_installer_is_careful_with_files
 
+# ---------------------------------------------------------------- allowance
+
+readonly NOTIFY_LOG="$TEST_ROOT_REAL/notify.log"
+export TRACK_NOTIFY_LOG="$NOTIFY_LOG"  # honored only in test mode: the notification is recorded, never shown
+
+# allowance_config: Padoque (client 12) gets ten hours a month with notices at 80% and 100%.
+allowance_config() {
+  write_report_config '[]'
+  jq '.allowances = [{client_id: 12, hours: "10", thresholds: [80, 100]}]' "$CONFIG_FILE" >"$CONFIG_FILE.new" \
+    && mv "$CONFIG_FILE.new" "$CONFIG_FILE"
+  reset_sim
+  : >"$NOTIFY_LOG"
+}
+allowance_at() { TRACK_NOW_T="$1" run_in "$P/padoque" allowance "${@:2}"; }
+notices() { grep -c '^aviso: ' "$OUT" || true; }
+notified() { wc -l <"$NOTIFY_LOG" | tr -d ' '; }
+
+test_a13_allowance_thresholds_balance_and_overage() {
+  allowance_config
+  row 22 2026-12-02T13:00:00Z 2026-12-02T20:59:00Z | seed_rows
+  allowance_at 2026-12-10T15:00:00Z
+  assert_eq 0 "$RC" "7h59 exit"
+  assert_line "$OUT" "Consumido (confirmado): 7h59m00s (79.8%)" "7h59 is not yet 80%"
+  assert_eq 0 "$(notices)" "no notice before 8h"
+
+  row 22 2026-12-03T13:00:00Z 2026-12-03T13:01:00Z | seed_rows
+  allowance_at 2026-12-10T15:00:00Z
+  assert_line "$OUT" "Consumido (confirmado): 8h00m00s (80.0%)" "8h is 80%"
+  assert_line "$OUT" "Contratado: 10h00m00s" "contracted hours come from the map"
+  assert_line "$OUT" "Saldo: 2h00m00s" "balance at 8h"
+  assert_line "$OUT" "Excedente: 0h00m00s" "no overage at 8h"
+  assert_eq 1 "$(notices)" "one notice at 80%"
+  assert_in "$OUT" "80%" "the notice names the threshold"
+  assert_eq 1 "$(notified)" "one macOS notification"
+  allowance_at 2026-12-10T15:00:00Z
+  assert_eq 0 "$(notices)" "repeating the reconciliation keeps one notice at 80%"
+
+  row 22 2026-12-04T13:00:00Z 2026-12-04T14:55:00Z | seed_rows
+  allowance_at 2026-12-10T15:00:00Z
+  assert_line "$OUT" "Consumido (confirmado): 9h55m00s (99.2%)" "9h55"
+  assert_eq 0 "$(notices)" "no notice between the thresholds"
+  row 22 2026-12-05T13:00:00Z 2026-12-05T13:10:00Z | seed_rows
+  allowance_at 2026-12-10T15:00:00Z
+  assert_line "$OUT" "Saldo: 0h00m00s" "the balance stops at zero"
+  assert_line "$OUT" "Excedente: 0h05m00s" "five minutes of overage"
+  assert_eq 1 "$(notices)" "one notice at 100%"
+  allowance_at 2026-12-10T15:00:00Z
+  allowance_at 2026-12-10T16:00:00Z
+  assert_eq 0 "$(notices)" "repeating keeps one notice at 100%"
+  assert_eq 2 "$(notified)" "one notification per threshold, in total"
+  assert_eq 2 "$(jq '.allowance_notices | length' "$STATE_FILE")" "the state records the two notices"
+
+  allowance_at 2027-01-01T12:00:00Z
+  assert_eq 0 "$RC" "next month exit"
+  assert_line "$OUT" "Saldo: 10h00m00s" "the next month opens with the full allowance"
+  assert_line "$OUT" "Consumido (confirmado): 0h00m00s (0.0%)" "no carried consumption"
+  assert_eq 0 "$(mutations)" "the allowance sends GET requests only"
+}
+
+test_allowance_estimate_is_labelled_and_never_notifies_twice() {
+  allowance_config
+  row 22 2026-12-02T13:00:00Z 2026-12-02T20:40:00Z | seed_rows  # 7h40 confirmed
+  write_state '{"activity":{"interval":{"project_id":22,"start":"2026-12-10T14:00:00Z","last":"2026-12-10T14:30:00Z","tabs":[],"by":"prompt"}}}'
+  allowance_at 2026-12-10T14:31:00Z
+  assert_eq 0 "$RC" "estimate exit"
+  assert_line "$OUT" "Consumido (confirmado): 7h40m00s (76.7%)" "the confirmed figure excludes the estimate"
+  assert_line "$OUT" "Estimativa local (nao confirmada): 0h30m00s" "the open interval is a labelled estimate"
+  assert_eq 1 "$(notices)" "the estimate crosses 80% and says so"
+  assert_in "$OUT" "estimativa" "the notice says it rests on an estimate"
+  row 22 2026-12-10T14:00:00Z 2026-12-10T14:30:00Z | seed_rows  # now published
+  allowance_at 2026-12-10T15:00:00Z
+  assert_line "$OUT" "Consumido (confirmado): 8h10m00s (81.7%)" "the estimate became confirmed"
+  assert_not_in "$OUT" "Estimativa local" "the confirmed interval is not counted twice"
+  assert_eq 0 "$(notices)" "confirming the estimate adds no duplicate notice"
+  assert_eq 1 "$(notified)" "one notification only"
+  assert_eq 0 "$(mutations)" "GET requests only"
+}
+
+test_allowance_incomplete_query_emits_no_notice() {
+  allowance_config
+  { row 22 2026-12-02T13:00:00Z 2026-12-02T17:00:00Z
+    row 22 2026-12-03T13:00:00Z 2026-12-03T17:00:00Z
+    row 22 2026-12-04T13:00:00Z 2026-12-04T13:30:00Z; } | seed_rows
+  sim "__pagesize?n=1"
+  sim "__failpage?n=2"
+  allowance_at 2026-12-10T15:00:00Z
+  assert_eq 2 "$RC" "an incomplete query exits 2"
+  assert_in "$OUT" "CONSULTA INCOMPLETA" "the output says the query is incomplete"
+  assert_eq 0 "$(notices)" "no notice from an incomplete total"
+  assert_eq 0 "$(notified)" "no notification either"
+  assert_eq null "$(jq -c '.allowance_notices // null' "$STATE_FILE" 2>/dev/null || echo null)" "nothing recorded as emitted"
+  sim "__failpage?n=0"
+  allowance_at 2026-12-10T15:00:00Z
+  assert_eq 0 "$RC" "complete query exit"
+  assert_eq 1 "$(notices)" "the notice comes once the total is complete"
+}
+
+test_allowance_clips_entries_at_the_month_boundary() {
+  allowance_config
+  row 22 2026-12-01T02:50:00Z 2026-12-01T03:30:00Z | seed_rows  # 23h50 on 30/11 to 00h30 on 01/12, local
+  allowance_at 2026-12-10T15:00:00Z
+  assert_line "$OUT" "Consumido (confirmado): 0h30m00s (5.0%)" "December keeps 30 minutes"
+  allowance_at 2026-12-10T15:00:00Z --month 2026-11
+  assert_line "$OUT" "Consumido (confirmado): 0h10m00s (1.7%)" "November keeps 10 minutes"
+  assert_eq 0 "$(mutations)" "GET requests only"
+}
+
+run_test "A13 allowance shows 80% and a 2h balance, then zero balance and 5 min overage, one notice per threshold, a fresh month" test_a13_allowance_thresholds_balance_and_overage
+run_test "allowance estimate from an open local interval is labelled and never notifies twice" test_allowance_estimate_is_labelled_and_never_notifies_twice
+run_test "allowance incomplete query emits no notice" test_allowance_incomplete_query_emits_no_notice
+run_test "allowance clips an entry at the month boundary" test_allowance_clips_entries_at_the_month_boundary
+
 printf '1..%s\n' "$TEST_NUMBER"

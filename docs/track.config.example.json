@@ -9,6 +9,9 @@
     {"client_id": 2000003, "modality": "remote", "hourly": "100.00", "from": "2026-01-01", "to": null},
     {"client_id": 2000003, "modality": "onsite", "hourly": "100.00", "from": "2026-01-01", "to": null}
   ],
+  "allowances": [
+    {"client_id": 2000001, "hours": "10", "thresholds": [80, 100]}
+  ],
   "keychain": {"service": "track-api-token", "account": "default"},
   "projects": [
     {"root": "~/projects/padoque", "client": "Padoque", "project": "Data Consulting",

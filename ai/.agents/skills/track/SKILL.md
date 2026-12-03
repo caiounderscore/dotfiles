@@ -19,6 +19,7 @@ Run the `track` CLI (installed at `~/.local/bin/track`); never call the Toggl AP
 | `track stop` | Stops the timer started by `track`. |
 | `track add --project <name> --start <ISO> --stop <ISO>` | Creates a closed entry with exactly those times; both need a UTC offset. |
 | `track report <espelho/interno/bladecp> <period> [--client X] [--project Y]` | Read-only report from the user's own Track entries, clipped to the period in the map's timezone. Period: `--day D`, `--week D`, `--month YYYY-MM` or `--from D --to D`. `espelho` is client-facing, requires `--client`, and never shows rates or money; `interno` adds the map's rates and fees in BRL; `bladecp` shows time by day and project only. Exit 2 means the query was incomplete. |
+| `track allowance [--client X] [--month YYYY-MM]` | Read-only monthly allowance of a client with an `allowances` entry in the map (hours and thresholds from the map): confirmed consumption, balance floored at zero, overage, and the local estimate labelled apart. Prints one `aviso:` line per client, month and threshold, once, only from a complete query. Exit 2 means the query was incomplete. |
 
 Activity (local preview, nothing is published):
 

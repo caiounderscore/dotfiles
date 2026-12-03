@@ -1449,6 +1449,139 @@ def cmd_report(cfg, args):
     return 2 if problems else 0
 
 
+def notify(text):
+    """The only place a macOS notification is raised; tests record it in TRACK_NOTIFY_LOG (test mode only) and never show one."""
+    log = test_env("TRACK_NOTIFY_LOG")
+    if log:
+        append_private(log, (text + "\n").encode())
+    elif os.environ.get("TRACK_TEST") != "1":
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            subprocess.run(["osascript", "-e", "on run argv", "-e", 'display notification (item 1 of argv) with title "track"',
+                            "-e", "end run", text], check=False, timeout=5, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def allowance_for(cfg, args):
+    """(allowance, client name): --client, else the current path's client, else the only allowance in the map."""
+    found = [a for a in cfg.get("allowances") or [] if isinstance(a, dict)]
+    names = {a.get("client_id"): clean(p.get("client", "")) for a in found for p in cfg["projects"]
+             if p.get("client_id") == a.get("client_id")}
+    if args.client:
+        found = [a for a in found if wanted(args.client, a.get("client_id"), names.get(a.get("client_id"), ""))]
+    else:
+        entry = resolve(cfg, os.getcwd())[0]
+        found = [a for a in found if entry and a.get("client_id") == entry.get("client_id")] or (found if len(found) == 1 else [])
+    if len(found) != 1:
+        raise Fail("no single allowance for this client; use --client (allowances are set in the map)")
+    a = found[0]
+    try:
+        hours = Decimal(str(a["hours"]))
+        limits = a.get("thresholds") or [100]
+        if not (hours.is_finite() and hours > 0 and hours * 3600 == int(hours * 3600)
+                and all(isinstance(x, int) and not isinstance(x, bool) and x > 0 for x in limits)):
+            raise ValueError
+    except (KeyError, InvalidOperation, ValueError):
+        raise Fail("the allowance in the map needs positive 'hours' (whole seconds) and integer 'thresholds'")
+    return a, int(hours * 3600), sorted(set(limits)), names.get(a["client_id"], str(a["client_id"]))
+
+
+def merged_secs(spans):
+    """Seconds covered by the union of (start, end) spans: an overlap is counted once."""
+    total, edge = 0, None
+    for a, b in sorted(spans):
+        a = max(a, edge) if edge else a
+        if b > a:
+            total += int((b - a).total_seconds())
+            edge = b
+    return total
+
+
+def cmd_allowance(cfg, args):
+    """The monthly allowance of one client: confirmed time from the provider (GET only), a labelled local estimate, and one
+    notice per client, month and threshold, kept in the state file."""
+    a, allowed, limits, client = allowance_for(cfg, args)
+    tz, t = report_tz(cfg), now()
+    local_now = t.astimezone(tz)
+    try:
+        first = datetime.strptime(args.month, "%Y-%m").date() if args.month else date(local_now.year, local_now.month, 1)
+    except ValueError:
+        raise Fail("month %r is not YYYY-MM" % args.month)
+    nxt = date(first.year + first.month // 12, first.month % 12 + 1, 1)
+    p_start, p_end = (datetime.combine(d, dtime(), tz).astimezone(timezone.utc) for d in (first, nxt))
+    month = first.strftime("%Y-%m")
+    mine = {e.get("project_id") for e in cfg["projects"] if e.get("client_id") == a["client_id"]} - {None}
+    local = []  # the local preview: closed intervals and the open one up to its last proven work
+    with state_lock():
+        state = load_state()
+        run_events(cfg, state, final=(t, None))
+        act = state.get("activity") or {}
+        for c in act.get("closed", []) + ([dict(act["interval"], end=act["interval"]["last"])] if act.get("interval") else []):
+            lo, hi = max(at(c["start"]), p_start), min(at(c["end"]), p_end)
+            if c.get("project_id") in mine and hi > lo:
+                local.append((lo, hi))
+    prov, problems, confirmed, extra = Provider(cfg), [], [], []
+    try:
+        entries, problems = prov.time_entries(p_start - LOOKBACK, p_end)
+        try:
+            cur = prov.current()
+            if isinstance(cur, dict) and cur.get("id") is not None and cur["id"] not in {e["id"] for e in entries}:
+                entries.append(cur)
+        except Fail as err:
+            problems.append("current timer unavailable (%s)" % err)
+        for e in entries:
+            if e.get("server_deleted_at") or e.get("project_id") not in mine:
+                continue
+            try:
+                begin, running = parse_time(e["start"]), not e.get("stop")
+                finish = t if running else parse_time(e["stop"])
+            except (Fail, KeyError, TypeError, AttributeError):
+                problems.append("unreadable entry ignored")
+                continue
+            lo, hi = max(begin, p_start), min(finish, p_end)
+            if hi > lo:
+                (extra if running else confirmed).append((lo, hi))  # a running timer is not confirmed yet
+    except Fail as err:
+        problems.append("Track unavailable (%s)" % err)
+        confirmed = None
+    done = None if confirmed is None else sum(int((b - a_).total_seconds()) for a_, b in confirmed)
+    est = merged_secs((confirmed or []) + extra + local) - merged_secs(confirmed or [])
+
+    def pct(secs):
+        return "%s%%" % (Decimal(secs) * 100 / allowed).quantize(Decimal("0.1"), ROUND_HALF_UP)
+
+    print("Franquia %s: %s (%s)" % (client, month, clean(cfg.get("timezone", "America/Sao_Paulo"))))
+    print("Contratado: %s" % fmt_dur(allowed))
+    if problems:
+        print("CONSULTA INCOMPLETA: %s" % "; ".join(problems))
+    if done is None:
+        print("Consumido (confirmado): indisponivel")
+    else:
+        print("Consumido (confirmado): %s (%s)" % (fmt_dur(done), pct(done)))
+        print("Saldo: %s" % fmt_dur(max(0, allowed - done)))
+        print("Excedente: %s" % fmt_dur(max(0, done - allowed)))
+    if est:
+        print("Estimativa local (nao confirmada): %s" % fmt_dur(est))
+        if done is not None:
+            both = done + est
+            print("Com estimativa: %s (%s), saldo %s, excedente %s" % (fmt_dur(both), pct(both), fmt_dur(max(0, allowed - both)),
+                                                                       fmt_dur(max(0, both - allowed))))
+    if problems or done is None or month != date(local_now.year, local_now.month, 1).strftime("%Y-%m"):
+        return 2 if problems or done is None else 0  # no notice from an incomplete total or from another month
+    total = done + est
+    with state_lock():  # recorded before it is shown: a crash in between loses a notice rather than repeating one
+        state = load_state()
+        seen = state.setdefault("allowance_notices", [])
+        fresh = [x for x in limits if total * 100 >= x * allowed and "%s|%s|%d" % (a["client_id"], month, x) not in seen]
+        seen += ["%s|%s|%d" % (a["client_id"], month, x) for x in fresh]
+        if fresh:
+            save_state(state)
+    for x in fresh:
+        line = "franquia %s em %s atingiu %d%% (%s de %s%s)" % (client, month, x, fmt_dur(total), fmt_dur(allowed),
+                                                               "; inclui estimativa local nao confirmada" if est else "")
+        print("aviso: " + line)
+        notify(line)
+    return 0
+
+
 def cmd_setup(cfg, args):
     """Read-only: validates IDs and project-to-client links; edits nothing. (`setup --hooks` is handled before the map loads)."""
     if args.apply:
@@ -1522,6 +1655,10 @@ def main(argv):
     when.add_argument("--from", dest="date_from", metavar="YYYY-MM-DD")
     rp.add_argument("--to", dest="date_to", metavar="YYYY-MM-DD")
     rp.set_defaults(fn=cmd_report)
+    lp = sub.add_parser("allowance")
+    lp.add_argument("--client")
+    lp.add_argument("--month", metavar="YYYY-MM")
+    lp.set_defaults(fn=cmd_allowance)
     args = ap.parse_args(argv)
     if args.cmd == "report" and bool(args.date_from) != bool(args.date_to):
         ap.error("--from and --to go together")
