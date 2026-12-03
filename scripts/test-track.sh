@@ -122,7 +122,7 @@ st = {}
 
 def reset():
     st.update(delay=0.0, clock=None, drop=False, failpost=False, force=None, garbage=False, projloop=0,
-              week=1, pagesize=0, failpage=0, shape="", shapepage=0, latency=0.0, fail=None, inject=None)
+              week=1, pagesize=0, failpage=0, shape="", shapepage=0, latency=0.0, skip=False, fail=None, inject=None, postlag=0.0, fmt="", drip=0.0)
 reset()
 
 def now():
@@ -130,6 +130,15 @@ def now():
 
 def secs(a, b):
     return int((datetime.strptime(a, FMT) - datetime.strptime(b, FMT)).total_seconds())
+
+def shown(e):  # the provider's answer in an odd but valid shape
+    if not e or not st["fmt"]: return e
+    e = dict(e)
+    for k in ("start", "stop"):
+        if e.get(k) and st["fmt"] == "ms": e[k] = e[k][:-1] + ".000Z"
+        if e.get(k) and st["fmt"] == "offset": e[k] = e[k][:-1] + "+00:00"
+    if st["fmt"] == "nocw": e.pop("created_with", None)
+    return e
 
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
@@ -151,10 +160,15 @@ class H(BaseHTTPRequestHandler):
         elif path == "/__projloop": st["projloop"] = 1 if q["on"][0] == "1" else 0
         elif path == "/__force":
             st["force"] = None if q["code"][0] == "0" else (int(q["code"][0]), q.get("loc", [None])[0])
-        elif path == "/__latency": st["latency"] = float(q["s"][0])
+        elif path == "/__latency": st["latency"] = float(q["s"][0]); st["skip"] = "current" in q.get("skip", [""])[0]
+        elif path == "/__postlag": st["postlag"] = float(q["s"][0])  # the entry is recorded, the answer comes late
+        elif path == "/__fmt": st["fmt"] = "" if q["m"][0] == "off" else q["m"][0]  # ms, offset or nocw on every read
+        elif path == "/__drip": st["drip"] = float(q["s"][0])  # the next entries listing arrives one byte at a time
+        elif path == "/__remove": entries[:] = [e for e in entries if e["id"] != body["id"]]
         elif path == "/__fail":  # every request fails: code 0 drops the connection; n limits how many; reset is the 402 header
             st["fail"] = None if q["code"][0] == "off" else dict(code=int(q["code"][0]), n=int(q.get("n", ["-1"])[0]),
-                                                                 reset=q.get("reset", ["60"])[0])
+                                                                 reset=q.get("reset", ["60"])[0],
+                                                                 methods=set(filter(None, q.get("methods", [""])[0].split(","))))
         elif path == "/__inject": st["inject"] = body  # a manual running timer appears right after the next entries listing
         elif path == "/__manual":
             start = body.get("start") or now()
@@ -180,9 +194,11 @@ class H(BaseHTTPRequestHandler):
         if u.path.startswith("/__"): return self.control(u.path, q, body)
         with open(LOG, "a") as fh:
             fh.write(json.dumps(dict(method=method, path=self.path, body=body, ts=time.time())) + "\n")
-        time.sleep(st["latency"])
+        if method in ("PUT", "DELETE"):  # never truncated: the suite asserts automation never sends these
+            with open(LOG + ".putdel", "a") as fh: fh.write(method + " " + self.path + "\n")
+        if not (st["skip"] and "current" in self.path): time.sleep(st["latency"])
         f = st["fail"]
-        if f and f["n"] != 0:
+        if f and f["n"] != 0 and (not f["methods"] or method in f["methods"]):
             f["n"] -= 1
             if f["code"] == 0: self.close_connection = True; return  # the connection drops with no answer
             return self.reply(f["code"], "x", {"X-Toggl-Quota-Resets-In": f["reset"]})
@@ -205,7 +221,7 @@ class H(BaseHTTPRequestHandler):
                 if loc: hdr["Location"] = loc
                 return self.reply(code, "x", hdr)
             if st["garbage"]: return self.reply(200, None, raw=b"<html>not json")
-            return self.reply(200, next((e for e in entries if e["stop"] is None), None))
+            return self.reply(200, shown(next((e for e in entries if e["stop"] is None), None)))
         if p == "/me" and method == "GET": return self.reply(200, dict(id=7, default_workspace_id=WID, beginning_of_week=st["week"]))
         if p == "/me/time_entries" and method == "GET":
             rows = entries
@@ -218,7 +234,14 @@ class H(BaseHTTPRequestHandler):
             if st["shape"] and st["shapepage"] in (0, int(q.get("page", ["1"])[0])):  # odd 200 bodies
                 rows = {"items": rows, "itemsnull": {"items": None}, "error": {"error": "boom"}}.get(st["shape"], "oops") \
                     if st["shape"] != "items" else {"items": rows}
-            self.reply(200, rows)
+            if st["drip"]:
+                n = int(st["drip"] / 0.2); self.send_response(200); self.send_header("Content-Length", str(n + 2)); self.end_headers()
+                try:
+                    for _ in range(n): self.wfile.write(b" "); self.wfile.flush(); time.sleep(0.2)
+                    self.wfile.write(b"[]")
+                except OSError: pass
+                st["drip"] = 0.0; self.close_connection = True; return
+            self.reply(200, [shown(e) for e in rows] if isinstance(rows, list) else rows)
             if st["inject"]:  # between this read and the caller's next write
                 i = st["inject"]; st["inject"] = None
                 entries.append(dict(workspace_id=WID, project_id=i["project_id"], start=i["start"], stop=None, duration=-1,
@@ -228,14 +251,9 @@ class H(BaseHTTPRequestHandler):
             if st["failpost"]: st["failpost"] = False; return self.reply(500, "no")
             e = dict(body, id=nxt[0]); nxt[0] += 1
             e["stop"] = body.get("stop"); entries.append(e)
+            time.sleep(st["postlag"])
             if st["drop"]: st["drop"] = False; return  # recorded, but the response is lost
             return self.reply(200, e)
-        if p.startswith(f"/workspaces/{WID}/time_entries/") and method in ("PUT", "DELETE"):
-            eid = int(p.split("/")[-1])
-            for e in list(entries):
-                if e["id"] == eid:
-                    if method == "DELETE": entries.remove(e); return self.reply(200, None)
-                    e.update({k: v for k, v in body.items() if k in ("start", "stop", "duration")}); return self.reply(200, e)
         if p.endswith("/stop") and method == "PATCH":
             eid = int(p.split("/")[-2])
             for e in entries:
@@ -283,7 +301,7 @@ run_in() {
     TRACK_TEST="${TRACK_TEST_T-$TRACK_TEST}" TRACK_TTY="${TRACK_TTY_T:-}" \
     TRACK_NOW="${TRACK_NOW_T:-}" TRACK_TAB="${TRACK_TAB_T:-}" TRACK_FOREGROUND="${TRACK_FOREGROUND_T:-}" \
     TRACK_FOCUSBREAKS_DIR="${FOCUS_DIR:-$TEST_ROOT_REAL/no-focusbreaks}" \
-    TRACK_SPAWN_SYNC="${SPAWN_T:-0}" FAKE_LOCK_FILE="$TEST_ROOT_REAL/keychain.locked" \
+    TRACK_SPAWN_SYNC="${SPAWN_T:-0}" TRACK_CRASH_AT="${CRASH_AT_T:-}" FAKE_LOCK_FILE="$TEST_ROOT_REAL/keychain.locked" \
     FAKE_SECURITY_LOG="$SECURITY_LOG" FAKE_TOKEN_FILE="$TOKEN_FILE" track "$@") >"$OUT" 2>"$ERR" || RC=$?
 }
 
@@ -313,7 +331,7 @@ mutations() { jq -s '[.[] | select(.method != "GET")] | length' "$REQUEST_LOG"; 
 sim_entries() { curl -fsS "$SIM_URL/__entries"; }
 count_req() { jq -s --arg m "$1" '[.[] | select(.method == $m)] | length' "$REQUEST_LOG"; }
 running_count() { sim_entries | jq '[.[] | select(.stop == null)] | length'; }
-write_state() { mkdir -p -- "$(dirname -- "$STATE_FILE")"; printf '%s\n' "$1" >"$STATE_FILE"; }
+write_state() { mkdir -p -- "$(dirname -- "$STATE_FILE")"; chmod 700 "$(dirname -- "$STATE_FILE")"; printf '%s\n' "$1" >"$STATE_FILE"; }
 iso_add() {
   python3 -c 'import sys
 from datetime import datetime, timedelta, timezone
@@ -1721,12 +1739,6 @@ test_review9_overrides_need_test_mode_and_the_provider_clock_is_real() {
 
   # The provider-facing paths never use a forged clock.
   reset_sim
-  TRACK_TEST_T="" TRACK_NOW_T="2020-01-01T00:00:00Z" run_in "$P/padoque" start
-  assert_eq 0 "$RC" "start exit"
-  assert_eq "$year" "$(jq -s -r '[.[] | select(.method == "POST")][0].body.start[0:4]' "$REQUEST_LOG")" "a start is stamped with the real clock"
-  TRACK_TEST_T="" TRACK_NOW_T="2099-01-01T00:00:00Z" run_in "$P/padoque" add --project "Data Consulting" \
-    --start 2030-01-01T10:00:00-03:00 --stop 2030-01-01T11:00:00-03:00
-  assert_eq 1 "$RC" "a forged clock cannot make a future entry acceptable"
   cat >"$TEST_ROOT_REAL/clock.py" <<'PY'
 import importlib.machinery, importlib.util, os, sys
 os.environ.update(TRACK_TEST="1", TRACK_NOW="2020-01-01T00:00:00Z")
@@ -1736,9 +1748,11 @@ loader.exec_module(mod)
 os.environ.pop("TRACK_API_BASE", None)
 print(mod.provider_now().year, end=" ")
 os.environ["TRACK_API_BASE"] = "http://127.0.0.1:1/api/v9"
-print(mod.provider_now().year)
+print(mod.provider_now().year, end=" ")
+del os.environ["TRACK_TEST"]  # no test mode: no loopback base, no synthetic clock
+print(mod.provider_now().year, mod.now().year)
 PY
-  assert_eq "$year 2020" "$(python3 -B -I "$TEST_ROOT_REAL/clock.py" "$TRACK_SOURCE")" "even in test mode only a loopback provider sees the synthetic clock"
+  assert_eq "$year 2020 $year $year" "$(python3 -B -I "$TEST_ROOT_REAL/clock.py" "$TRACK_SOURCE")" "even in test mode only a loopback provider sees the synthetic clock"
 }
 
 test_review10_a_busy_lock_spools_the_signal_and_the_next_process_merges_it() {
@@ -1896,7 +1910,10 @@ track_entries() { sim_entries | jq -c '[.[] | select(.created_with == "dotfiles-
 wait_sync_idle() {
   for _ in $(seq 100); do
     python3 -I -c 'import fcntl, os, sys
-fd = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR, 0o600)
+try:
+    fd = os.open(sys.argv[1], os.O_RDWR)
+except OSError:
+    sys.exit(0)
 try:
     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
 except OSError:
@@ -1953,16 +1970,18 @@ test_a09_manual_start_between_read_and_write_is_kept_and_blocks_until_resume() {
   sim __inject '{"project_id":22,"start":"2026-12-03T12:20:00Z"}'  # a manual timer on the same project, started on the phone
   sync_at 09:31:00
   assert_eq 0 "$RC" "sync exit"
-  assert_eq '[[22,"2026-12-03T12:00:00Z","2026-12-03T12:20:00Z",1200]]' "$(track_entries)" "the entry was cut where the manual timer starts"
+  assert_eq '[[22,"2026-12-03T12:00:00Z","2026-12-03T12:30:00Z",1800]]' "$(track_entries)" "nothing was visible at read time: published as proven"
   local manual
   manual=$(manual_entries)
   assert_eq '[{"workspace_id":1000,"project_id":22,"start":"2026-12-03T12:20:00Z","stop":null,"duration":-1,"created_with":"mobile","tags":[],"id":1}]' \
     "$manual" "the manual timer is intact, byte for byte"
-  assert_eq '[["2026-12-03T12:20:00Z","2026-12-03T12:30:00Z","manual"]]' "$(state_q '[.activity.uncertain[] | [.start, .end, .reason]]')" \
-    "the contested part is in review with its real bounds"
-  assert_eq '[[22,"2026-12-03T12:00:00Z","2026-12-03T12:20:00Z"]]' "$(state_q '[.activity.closed[] | [.project_id, .start, .end]]')" \
-    "the confirmed total excludes it"
+  sync_at 09:32:00  # the next cycle's read is the audit
+  assert_eq '[["2026-12-03T12:00:00Z","2026-12-03T12:30:00Z","overlap"]]' "$(state_q '[.activity.uncertain[] | [.start, .end, .reason]]')" \
+    "the contested interval is in review with its real bounds"
+  assert_eq '[]' "$(state_q '.activity.closed')" "and out of the confirmed total"
   assert_eq '"manual"' "$(state_q .external.kind)" "a manual start sets the block"
+  assert_eq "$manual" "$(manual_entries)" "the manual timer is intact"
+  assert_eq '[[22,"2026-12-03T12:00:00Z","2026-12-03T12:30:00Z",1800]]' "$(track_entries)" "our entry is never modified"
 
   # Restart and repeat the event: nothing is published, automation stays suspended.
   local requests
@@ -1985,9 +2004,58 @@ test_a09_manual_start_between_read_and_write_is_kept_and_blocks_until_resume() {
   assert_eq null "$(state_q '.external // null')" "track resume lifts the block"
   sig 10:00:00 zsh command /dev/ttys053
   no_interval && fail "automation resumed after track resume"
-  assert_eq 0 "$(count_req DELETE)" "nothing was deleted"
-  assert_eq 1 "$(count_req PUT)" "one shortening of our own entry"
   assert_eq 1 "$(count_req POST)" "one POST"
+}
+
+test_a09_published_entries_are_only_flagged_never_modified() {
+  # A published entry that is deleted, edited or overlapped by hand is reported once and left alone: no PUT, no DELETE.
+  local case
+  for case in cover deleted edited; do
+    reset_sim
+    sync_config true
+    closed_state 22 2026-12-03T12:00:00Z 2026-12-03T12:30:00Z
+    sync_at 09:31:00
+    assert_eq 1 "$(count_req POST)" "$case: published"
+    case "$case" in
+      cover) sim __manual '{"project_id":23,"start":"2026-12-03T11:50:00Z","stop":"2026-12-03T12:40:00Z"}' ;;
+      deleted) sim __remove '{"id":1}' ;;
+      edited) sim __edit '{"id":1,"stop":"2026-12-03T12:25:00Z","duration":1500}' ;;
+    esac
+    sync_at 09:40:00
+    assert_eq 0 "$RC" "$case: sync exit"
+    assert_eq "[[\"2026-12-03T12:00:00Z\",\"2026-12-03T12:30:00Z\",\"$([[ $case == cover ]] && echo overlap || echo "$case")\"]]" \
+      "$(state_q '[.activity.uncertain[] | [.start, .end, .reason]]')" "$case: one window with the real bounds"
+    assert_eq '[]' "$(state_q '.activity.closed')" "$case: out of the confirmed total"
+    assert_eq '"manual"' "$(state_q .external.kind)" "$case: the block is set"
+    assert_eq 0 "$(count_req PUT)" "$case: no PUT"
+    assert_eq 0 "$(count_req DELETE)" "$case: no DELETE"
+    sync_at 09:41:00
+    sync_at 09:42:00
+    assert_eq 1 "$(state_q '.activity.uncertain | length')" "$case: reported once"
+    assert_eq 1 "$(count_req POST)" "$case: nothing was sent again"
+  done
+
+  # The provider's own formatting (milliseconds, +00:00, no created_with) is not an edit.
+  for case in ms offset nocw; do
+    reset_sim
+    sync_config true
+    closed_state 22 2026-12-03T12:00:00Z 2026-12-03T12:30:00Z
+    sync_at 09:31:00
+    sim "__fmt?m=$case"
+    sync_at 09:40:00
+    assert_eq 0 "$(state_q '.activity.uncertain // [] | length')" "$case: nothing flagged"
+    assert_eq null "$(state_q '.external // null')" "$case: no block"
+    assert_eq 1 "$(count_req POST)" "$case: no second entry"
+  done
+  # ... and a lost response is still recognised by exact start, stop and project when created_with is absent.
+  reset_sim
+  sync_config true
+  closed_state 22 2026-12-03T12:00:00Z 2026-12-03T12:30:00Z
+  sim __drop
+  sim "__fmt?m=nocw"
+  sync_at 09:31:00
+  assert_eq 1 "$(count_req POST)" "adopted without created_with"
+  assert_eq 1 "$(sim_entries | jq length)" "one entry"
 }
 
 test_a09_late_manual_edit_and_lookalike_entries_are_contested_not_adopted() {
@@ -2003,15 +2071,14 @@ test_a09_late_manual_edit_and_lookalike_entries_are_contested_not_adopted() {
   manual=$(manual_entries)
   sync_at 09:40:00
   assert_eq 0 "$RC" "sync exit"
-  assert_eq '[[22,"2026-12-03T12:00:00Z","2026-12-03T12:20:00Z",1200]]' "$(track_entries)" "our own entry gives way"
+  assert_eq '[[22,"2026-12-03T12:00:00Z","2026-12-03T12:30:00Z",1800]]' "$(track_entries)" "our own entry is untouched"
   assert_eq "$manual" "$(manual_entries)" "the edited manual entry is intact, byte for byte"
-  assert_eq '[["2026-12-03T12:20:00Z","2026-12-03T12:30:00Z","manual"]]' "$(state_q '[.activity.uncertain[] | [.start, .end, .reason]]')" \
-    "the contested part is in review"
+  assert_eq '[["2026-12-03T12:00:00Z","2026-12-03T12:30:00Z","overlap"]]' "$(state_q '[.activity.uncertain[] | [.start, .end, .reason]]')" \
+    "the contested interval is in review"
   assert_eq '"manual"' "$(state_q .external.kind)" "a late edit sets the block"
   sync_at 09:41:00
   sync_at 09:42:00
-  assert_eq 1 "$(count_req PUT)" "a repeat never shortens twice"
-  assert_eq 1 "$(state_q '.activity.uncertain | length')" "nor duplicates the review"
+  assert_eq 1 "$(state_q '.activity.uncertain | length')" "a repeat never duplicates the review"
 
   # A manual entry that equals the interval exactly is a look-alike: contested whole, never adopted, nothing sent.
   reset_sim
@@ -2215,12 +2282,327 @@ test_the_overlap_invariant_can_fail() {
   check_invariants  # overlap with a manual entry is the contested case, not an invariant breach
 }
 
+# ---------------------------------------------------------------- review fixes (ticket 04)
+
+uncertain_q() { state_q '[.activity.uncertain[] | [.start, .end, .reason]]'; }
+
+test_item2_published_intervals_are_rechecked_for_a_configurable_time() {
+  reset_sim
+  sync_config true
+  # Published 2 hours ago and gone at the provider: reported (the default window is 24 hours).
+  write_state '{"activity":{"closed":[{"project_id":22,"start":"2026-12-03T09:00:00Z","end":"2026-12-03T10:00:00Z","reason":"pause","sent":77}]}}'
+  sync_at 09:00:00
+  assert_eq 0 "$RC" "sync exit"
+  assert_eq '[["2026-12-03T09:00:00Z","2026-12-03T10:00:00Z","deleted"]]' "$(uncertain_q)" "an interval 2 h old is re-checked"
+  assert_eq '"manual"' "$(state_q .external.kind)" "and blocks"
+  # Published 3 days ago: outside the window, forgotten, zero requests.
+  reset_sim
+  write_state '{"activity":{"closed":[{"project_id":22,"start":"2026-11-30T09:00:00Z","end":"2026-11-30T10:00:00Z","reason":"pause","sent":77}]}}'
+  sync_at 09:00:00
+  assert_eq 0 "$(request_count)" "nothing old enough to matter is read for"
+  assert_eq '[]' "$(state_q '.activity.closed')" "it is dropped from the state"
+  assert_eq null "$(state_q '.activity.uncertain // null')" "and never reported"
+  # A one-hour window: the 2 h old interval is no longer re-checked.
+  reset_sim
+  jq '.sync_recheck_hours = 1' "$CONFIG_FILE" >"$CONFIG_FILE.new" && mv "$CONFIG_FILE.new" "$CONFIG_FILE"
+  write_state '{"activity":{"closed":[{"project_id":22,"start":"2026-12-03T09:00:00Z","end":"2026-12-03T10:00:00Z","reason":"pause","sent":77}]}}'
+  sync_at 09:00:00
+  assert_eq 0 "$(request_count)" "the window is configurable"
+}
+
+# geometry NAME MANUAL_START MANUAL_STOP ENTRIES WINDOWS
+geometry() {
+  reset_sim
+  sync_config true
+  closed_state 22 2026-12-03T12:00:00Z 2026-12-03T12:30:00Z
+  sim __manual "{\"project_id\":22,\"start\":\"$2\",\"stop\":\"$3\"}"
+  sync_at 09:31:00
+  assert_eq 0 "$(count_req POST)" "$1: nothing is published in the cycle that detects the manual entry"
+  assert_eq '"manual"' "$(state_q .external.kind)" "$1: the block is set first"
+  assert_eq "$5" "$(uncertain_q)" "$1: only the contested overlap is in review"
+  run_in "$P/padoque" resume
+  assert_eq 0 "$RC" "$1: resume"
+  sync_at 09:40:00
+  assert_eq "$4" "$(track_entries)" "$1: every free part is published as its own entry"
+  assert_eq '{}' "$(state_q '.ops // {}')" "$1: each operation record is cleared"
+  assert_eq "$5" "$(uncertain_q)" "$1: the review is unchanged"
+  assert_eq null "$(state_q '.external // null')" "$1: no new block"
+}
+
+test_item3_manual_detection_blocks_first_and_every_free_part_is_published_after_resume() {
+  reset_sim
+  sync_config true
+  closed_state 22 2026-12-03T12:00:00Z 2026-12-03T12:10:00Z 22 2026-12-03T12:20:00Z 2026-12-03T12:30:00Z
+  sim __manual '{"project_id":23,"start":"2026-12-03T13:00:00Z"}'  # a manual timer that overlaps neither interval
+  sync_at 09:31:00
+  assert_eq 0 "$(count_req POST)" "a running manual timer: nothing else is published in that cycle"
+  assert_eq '"manual"' "$(state_q .external.kind)" "the block is set"
+  assert_eq 2 "$(state_q '.activity.closed | length')" "both intervals stay for later"
+
+  geometry inside 2026-12-03T12:10:00Z 2026-12-03T12:12:00Z \
+    '[[22,"2026-12-03T12:00:00Z","2026-12-03T12:10:00Z",600],[22,"2026-12-03T12:12:00Z","2026-12-03T12:30:00Z",1080]]' \
+    '[["2026-12-03T12:10:00Z","2026-12-03T12:12:00Z","manual"]]'
+  geometry start 2026-12-03T11:50:00Z 2026-12-03T12:10:00Z '[[22,"2026-12-03T12:10:00Z","2026-12-03T12:30:00Z",1200]]' \
+    '[["2026-12-03T12:00:00Z","2026-12-03T12:10:00Z","manual"]]'
+  geometry end 2026-12-03T12:20:00Z 2026-12-03T12:40:00Z '[[22,"2026-12-03T12:00:00Z","2026-12-03T12:20:00Z",1200]]' \
+    '[["2026-12-03T12:20:00Z","2026-12-03T12:30:00Z","manual"]]'
+  geometry cover 2026-12-03T11:00:00Z 2026-12-03T13:00:00Z '[]' '[["2026-12-03T12:00:00Z","2026-12-03T12:30:00Z","manual"]]'
+}
+
+test_item4_a_4xx_on_a_post_sends_that_interval_to_review_and_the_queue_moves_on() {
+  local code before
+  for code in 400 404 422; do
+    reset_sim
+    sync_config true
+    closed_state 22 2026-12-03T12:00:00Z 2026-12-03T12:20:00Z 22 2026-12-03T12:40:00Z 2026-12-03T13:00:00Z
+    sim "__fail?code=$code&n=1&methods=POST"
+    sync_at 09:31:00
+    assert_eq 1 "$RC" "$code: the cycle reports a problem"
+    assert_eq 2 "$(count_req POST)" "$code: the rejected POST is not retried and does not block the next interval"
+    assert_eq '[[22,"2026-12-03T12:40:00Z","2026-12-03T13:00:00Z",1200]]' "$(track_entries)" "$code: the next interval is published"
+    assert_eq "[[\"2026-12-03T12:00:00Z\",\"2026-12-03T12:20:00Z\",\"rejected by the provider (HTTP $code)\"]]" "$(uncertain_q)" \
+      "$code: the rejected interval is in review with the reason"
+    assert_eq '{}' "$(state_q '.ops // {}')" "$code: its operation record is cleared"
+    assert_eq null "$(state_q '.external // null')" "$code: not a manual intervention"
+    status_at 09:32:00
+    assert_in "$OUT" "provider rejected an interval" "$code: status shows the cause"
+    assert_not_in "$OUT" "sync: pending" "$code: nothing stays pending"
+    before=$(request_count)
+    sync_at 09:33:00 --auto
+    assert_eq "$before" "$(request_count)" "$code: the cooldown applies to background syncs"
+  done
+}
+
+test_item5_an_interval_of_an_unmapped_project_goes_to_review_once_at_no_cost() {
+  reset_sim
+  sync_config true
+  closed_state 9999 2026-12-03T12:00:00Z 2026-12-03T12:30:00Z
+  sync_at 09:31:00
+  assert_eq 0 "$(request_count)" "no request is spent on it"
+  assert_eq '[["2026-12-03T12:00:00Z","2026-12-03T12:30:00Z","project not in the map"]]' "$(uncertain_q)" "it is in review with the reason"
+  assert_eq '[]' "$(state_q '.activity.closed')" "and no longer pending"
+  sync_at 09:32:00
+  assert_eq 1 "$(state_q '.activity.uncertain | length')" "once"
+  closed_state 9999 2026-12-03T12:00:00Z 2026-12-03T12:30:00Z
+  SPAWN_T=1 sig 09:40:00 zsh command /dev/ttys071
+  sleep 1
+  wait_sync_idle
+  assert_eq 0 "$(request_count)" "a signal does not start a sync when nothing is publishable"
+  assert_eq 1 "$(state_q '.activity.closed | length')" "the interval is left for a manual sync"
+}
+
+test_item6_one_read_per_cycle_and_no_read_after_the_write() {
+  reset_sim
+  sync_config true
+  closed_state 22 2026-12-03T12:00:00Z 2026-12-03T12:10:00Z
+  sync_at 09:55:00
+  assert_eq 3 "$(request_count)" "one interval: current timer, one entries read, one POST"
+  reset_sim
+  closed_state 22 2026-12-03T12:00:00Z 2026-12-03T12:10:00Z 22 2026-12-03T12:20:00Z 2026-12-03T12:30:00Z 22 2026-12-03T12:40:00Z 2026-12-03T12:50:00Z
+  sync_at 09:55:00
+  assert_eq 5 "$(request_count)" "three intervals share the reads: 2 + 3 requests"
+  assert_eq 3 "$(count_req POST)" "three entries"
+  assert_eq 0 "$(jq -s '[.[] | select(.path | contains("page="))] | length' "$REQUEST_LOG")" "no speculative second page"
+  assert_eq 1 "$(jq -s '[.[] | select(.path | test("/me/time_entries[?]"))] | length' "$REQUEST_LOG")" "one entries read"
+
+  reset_sim
+  sim __seed "$(python3 -I -c 'import json
+from datetime import datetime, timedelta
+b = datetime(2026, 12, 1)
+f = "%Y-%m-%dT%H:%M:%SZ"
+print(json.dumps([{"project_id": 23, "start": (b + timedelta(minutes=2 * i)).strftime(f), "stop": (b + timedelta(minutes=2 * i, seconds=30)).strftime(f)} for i in range(1000)]))')"
+  closed_state 22 2026-12-03T12:00:00Z 2026-12-03T12:10:00Z
+  : >"$REQUEST_LOG"
+  sync_at 09:55:00
+  assert_eq 1 "$RC" "a full page is an incomplete read"
+  assert_in "$OUT" "incomplete" "the message says so"
+  assert_eq 0 "$(count_req POST)" "nothing is mutated"
+  assert_eq 2 "$(request_count)" "and it is not retried"
+}
+
+test_item7_a_manual_sync_waits_for_the_lock_a_bounded_time_and_a_cycle_has_a_deadline() {
+  reset_sim
+  sync_config true
+  jq '.sync_lock_wait_seconds = 1' "$CONFIG_FILE" >"$CONFIG_FILE.new" && mv "$CONFIG_FILE.new" "$CONFIG_FILE"
+  closed_state 22 2026-12-03T12:00:00Z 2026-12-03T12:10:00Z
+  rm -f "$TEST_ROOT_REAL/held"
+  python3 -I -c 'import fcntl, os, sys, time
+fd = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR, 0o600)
+fcntl.flock(fd, fcntl.LOCK_EX)
+open(sys.argv[2], "w").write("1")
+time.sleep(8)' "$(dirname -- "$STATE_FILE")/sync.lock" "$TEST_ROOT_REAL/held" &
+  local holder=$! started elapsed
+  for _ in $(seq 50); do [[ -s "$TEST_ROOT_REAL/held" ]] && break; sleep 0.1; done
+  started=$(now_ms)
+  sync_at 09:31:00
+  elapsed=$(($(now_ms) - started))
+  kill -9 "$holder" 2>/dev/null || true; wait "$holder" 2>/dev/null || true
+  assert_eq 1 "$RC" "a busy lock ends a manual sync"
+  assert_in "$OUT" "another sync is running" "and says so"
+  [[ $elapsed -lt 5000 ]] || fail "the manual sync waited ${elapsed} ms for the lock"
+  assert_eq 0 "$(request_count)" "no request"
+
+  # A server that drips its answer cannot hold the lock beyond the cycle's deadline.
+  reset_sim
+  jq '.sync_budget_seconds = 2' "$CONFIG_FILE" >"$CONFIG_FILE.new" && mv "$CONFIG_FILE.new" "$CONFIG_FILE"
+  closed_state 22 2026-12-03T12:00:00Z 2026-12-03T12:10:00Z
+  sim "__drip?s=30"
+  started=$(now_ms)
+  sync_at 09:31:00
+  elapsed=$(($(now_ms) - started))
+  assert_eq 1 "$RC" "the slow answer fails the cycle"
+  [[ $elapsed -lt 12000 ]] || fail "the cycle ran ${elapsed} ms past its deadline"
+  wait_sync_idle
+  assert_eq 0 "$(count_req POST)" "nothing was written on a half-read answer"
+}
+
+test_item8_the_detached_sync_inherits_nothing_and_the_base_override_needs_test_mode() {
+  cat >"$TEST_ROOT_REAL/spawn.py" <<'PY'
+import importlib.machinery, importlib.util, json, os, sys
+for k in [k for k in os.environ if k.startswith(("TRACK_", "FAKE_"))]: del os.environ[k]
+os.environ.update(PWD="/secret/repo-name", OLDPWD="/secret/other-repo", TRACK_API_BASE="http://127.0.0.1:9/api/v9",
+                  GITHUB_TOKEN="zzz", TRACK_NOW="2020-01-01T00:00:00Z", HOME="/home/x", PATH="/stubs:/usr/bin", FAKE_X="1")
+os.environ.pop("TRACK_TEST", None)
+loader = importlib.machinery.SourceFileLoader("track_cli", sys.argv[1])
+mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("track_cli", loader))
+loader.exec_module(mod)
+cwd, env = mod.spawn_params()
+out = {"cwd": cwd, "keys": sorted(env), "stubs": "/stubs" in env["PATH"], "base": mod.base_url()}
+os.environ["TRACK_TEST"] = "1"
+cwd2, env2 = mod.spawn_params()
+out.update(test_keys=sorted(env2), test_base=mod.base_url())
+print(json.dumps(out, sort_keys=True))
+PY
+  assert_eq '{"base": "https://api.track.toggl.com/api/v9", "cwd": "/", "keys": ["HOME", "PATH"], "stubs": false, "test_base": "http://127.0.0.1:9/api/v9", "test_keys": ["FAKE_X", "HOME", "PATH", "TRACK_API_BASE", "TRACK_NOW", "TRACK_TEST"]}' \
+    "$(python3 -B -I "$TEST_ROOT_REAL/spawn.py" "$TRACK_SOURCE")" "a minimal environment and a neutral directory; the override is test-only"
+  # Behaviour: outside test mode a loopback override reaches nobody (a dead proxy stands in for the real host).
+  reset_sim
+  write_config true
+  https_proxy=http://127.0.0.1:1 HTTPS_PROXY=http://127.0.0.1:1 TRACK_TEST_T="" run_in "$P/padoque" status
+  assert_eq 0 "$(request_count)" "no request reaches the recorder without test mode"
+}
+
+test_item9_a_huge_reset_is_clamped_and_a_malformed_wait_keeps_the_hold() {
+  reset_sim
+  sync_config true
+  closed_state 22 2026-12-03T12:00:00Z 2026-12-03T12:30:00Z
+  sim "__fail?code=402&n=1&reset=99999999999999999999999"
+  sync_at 09:31:00
+  assert_eq 1 "$RC" "the cycle fails cleanly"
+  assert_not_in "$ERR" "Traceback" "no traceback"
+  assert_eq '"2026-12-04T12:31:00Z"' "$(state_q .access.until)" "the wait is clamped to 24 hours"
+  local until
+  for until in '"garbage"' '5' 'null'; do
+    reset_sim
+    write_state "{\"access\":{\"cause\":\"quota\",\"since\":\"2026-12-03T12:30:00Z\",\"until\":$until},
+      \"activity\":{\"closed\":[{\"project_id\":22,\"start\":\"2026-12-03T12:00:00Z\",\"end\":\"2026-12-03T12:30:00Z\",\"reason\":\"pause\"}]}}"
+    sync_at 09:31:00
+    assert_eq 0 "$(request_count)" "until=$until: a malformed wait keeps the hold"
+    assert_not_in "$ERR" "Traceback" "until=$until: no traceback"
+  done
+}
+
+test_item10_the_state_directory_must_be_private_and_the_lock_is_never_a_link() {
+  reset_sim
+  sync_config true
+  closed_state 22 2026-12-03T12:00:00Z 2026-12-03T12:30:00Z
+  local dir
+  dir="$(dirname -- "$STATE_FILE")"
+  chmod 755 "$dir"
+  sync_at 09:31:00
+  chmod 700 "$dir"
+  assert_eq 1 "$RC" "a state directory open to others is refused"
+  assert_in "$ERR" "state directory" "with a message"
+  assert_eq 0 "$(request_count)" "before any request"
+  rm -f "$dir/sync.lock"
+  ln -s "$TEST_ROOT_REAL/elsewhere" "$dir/sync.lock"
+  sync_at 09:31:00
+  rm -f "$dir/sync.lock"
+  assert_eq 1 "$RC" "a symlinked lock is refused"
+  [[ ! -e "$TEST_ROOT_REAL/elsewhere" ]] || fail "the link was followed"
+}
+
+test_crash_windows_each_leave_exactly_one_entry() {
+  local point
+  for point in before_post after_response; do
+    reset_sim
+    sync_config true
+    closed_state 22 2026-12-03T12:00:00Z 2026-12-03T12:30:00Z
+    CRASH_AT_T=$point sync_at 09:31:00
+    assert_eq 137 "$RC" "$point: the process died"
+    assert_eq 1 "$(state_q '.ops | length')" "$point: the operation record survives"
+    sync_at 09:32:00
+    assert_eq 0 "$RC" "$point: restart"
+    assert_eq 1 "$(count_req POST)" "$point: one POST in all"
+    assert_eq '[[22,"2026-12-03T12:00:00Z","2026-12-03T12:30:00Z",1800]]' "$(track_entries)" "$point: exactly one entry"
+    assert_eq '{}' "$(state_q '.ops // {}')" "$point: the record is cleared"
+  done
+  # Killed between the POST and its answer.
+  reset_sim
+  sync_config true
+  closed_state 22 2026-12-03T12:00:00Z 2026-12-03T12:30:00Z
+  sim "__postlag?s=3"
+  sync_at 09:31:00 &
+  local runner=$!
+  for _ in $(seq 100); do [[ "$(count_req POST)" -ge 1 ]] && break; sleep 0.1; done  # the simulator is busy with its lag: read the log
+  sleep 0.3
+  pkill -9 -f "$STUBS/track sync" || true
+  wait "$runner" 2>/dev/null || true
+  sim "__postlag?s=0"
+  assert_eq 1 "$(state_q '.ops | length')" "mid: the operation record survives"
+  sync_at 09:32:00
+  assert_eq 0 "$RC" "mid: restart"
+  assert_eq 1 "$(count_req POST)" "mid: one POST in all"
+  assert_eq 1 "$(sim_entries | jq length)" "mid: exactly one entry"
+}
+
+test_pause_and_stop_do_not_wait_for_the_detached_sync() {
+  local cmd started elapsed
+  for cmd in pause stop; do
+    reset_sim
+    sync_config true
+    closed_state 22 2026-12-03T12:00:00Z 2026-12-03T12:30:00Z
+    sim "__latency?s=6&skip=current"
+    started=$(now_ms)
+    SPAWN_T=1 TRACK_NOW_T="$(tstamp 09:40:00)" run_in "$P/padoque" "$cmd"
+    elapsed=$(($(now_ms) - started))
+    assert_eq 0 "$RC" "$cmd exit"
+    [[ $elapsed -lt 4000 ]] || fail "$cmd waited ${elapsed} ms for the network"
+    for _ in $(seq 200); do [[ "$(sim_entries | jq length)" -ge 1 ]] && break; sleep 0.2; done
+    sim "__latency?s=0"
+    wait_sync_idle
+    assert_eq 1 "$(count_req POST)" "$cmd: the detached sync published once"
+  done
+}
+
+test_the_quota_hold_survives_a_restart_and_stops_the_background_sync() {
+  reset_sim
+  sync_config true
+  closed_state 22 2026-12-03T12:00:00Z 2026-12-03T12:30:00Z
+  sim "__fail?code=402&n=1&reset=60"
+  sync_at 09:31:00
+  assert_eq '"quota"' "$(state_q .access.cause)" "the wait is in the state file"
+  local before
+  before=$(request_count)
+  SPAWN_T=1 sig 09:31:30 zsh command /dev/ttys072
+  sleep 1
+  wait_sync_idle
+  assert_eq "$before" "$(request_count)" "a signal inside the wait starts no sync"
+  sync_at 09:31:59
+  assert_eq "$before" "$(request_count)" "a fresh process makes zero calls inside the wait"
+}
+
+test_no_automatic_put_or_delete_in_the_whole_suite() {
+  [[ ! -s "$REQUEST_LOG.putdel" ]] || fail "automation sent a PUT or DELETE: $(<"$REQUEST_LOG.putdel")"
+}
+
 run_test() {
   CURRENT_TEST="$1"
   TEST_NUMBER=$((TEST_NUMBER + 1))
   [[ -z "${TEST_ONLY:-}" || "$2" == "$TEST_ONLY" ]] || return 0  # TEST_ONLY=test_function runs a single test
   SKIP_REASON=""
   "$2"
+  wait_sync_idle  # a detached sync must not outlive its test and race the next reset
   if [[ -n "$SKIP_REASON" ]]; then
     printf 'ok %s - %s # SKIP %s\n' "$TEST_NUMBER" "$CURRENT_TEST" "$SKIP_REASON"
   else
@@ -2409,5 +2791,19 @@ run_test "A13 allowance shows 80% and a 2h balance, then zero balance and 5 min 
 run_test "allowance estimate from an open local interval is labelled and never notifies twice" test_allowance_estimate_is_labelled_and_never_notifies_twice
 run_test "allowance incomplete query emits no notice" test_allowance_incomplete_query_emits_no_notice
 run_test "allowance clips an entry at the month boundary" test_allowance_clips_entries_at_the_month_boundary
+run_test "A09 a published entry that is deleted, edited or overlapped by hand is flagged once and never modified; odd time formats are not edits" test_a09_published_entries_are_only_flagged_never_modified
+run_test "item 2 published intervals are re-checked for a configurable time" test_item2_published_intervals_are_rechecked_for_a_configurable_time
+run_test "item 3 a manual start or overlap blocks first; every free part is published after resume" test_item3_manual_detection_blocks_first_and_every_free_part_is_published_after_resume
+run_test "item 4 a 4xx on a POST sends the interval to review and the queue moves on" test_item4_a_4xx_on_a_post_sends_that_interval_to_review_and_the_queue_moves_on
+run_test "item 5 an interval of an unmapped project goes to review once at no cost" test_item5_an_interval_of_an_unmapped_project_goes_to_review_once_at_no_cost
+run_test "item 6 one read per cycle, none after the write" test_item6_one_read_per_cycle_and_no_read_after_the_write
+run_test "item 7 a manual sync waits for the lock a bounded time; a cycle has a deadline" test_item7_a_manual_sync_waits_for_the_lock_a_bounded_time_and_a_cycle_has_a_deadline
+run_test "item 8 the detached sync inherits nothing; the base override needs test mode" test_item8_the_detached_sync_inherits_nothing_and_the_base_override_needs_test_mode
+run_test "item 9 a huge 402 reset is clamped; a malformed wait keeps the hold" test_item9_a_huge_reset_is_clamped_and_a_malformed_wait_keeps_the_hold
+run_test "item 10 a shared state directory and a symlinked lock are refused" test_item10_the_state_directory_must_be_private_and_the_lock_is_never_a_link
+run_test "crash before the POST, after the answer, and a kill mid-POST each leave one entry" test_crash_windows_each_leave_exactly_one_entry
+run_test "pause and stop do not wait for the detached sync" test_pause_and_stop_do_not_wait_for_the_detached_sync
+run_test "the 402 hold survives a restart and stops the background sync" test_the_quota_hold_survives_a_restart_and_stops_the_background_sync
+run_test "no automatic PUT or DELETE anywhere in the suite" test_no_automatic_put_or_delete_in_the_whole_suite
 
 printf '1..%s\n' "$TEST_NUMBER"

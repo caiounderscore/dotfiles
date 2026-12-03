@@ -78,6 +78,13 @@ class Rejected(Fail):
     pass
 
 
+class Refused(Fail):
+    """Another 4xx answer: the request was not carried out. `code` is the HTTP status."""
+    def __init__(self, msg, code):
+        super().__init__(msg)
+        self.code = code
+
+
 class Keychain(Fail):
     pass
 
@@ -144,7 +151,13 @@ def state_lock(timeout=None, name="lock"):
     With a timeout the wait is bounded (hooks must never delay a prompt) and raises Fail when it runs out."""
     directory = os.path.dirname(state_path())
     os.makedirs(directory, mode=0o700, exist_ok=True)
-    fd = os.open(os.path.join(directory, name), os.O_CREAT | os.O_RDWR, 0o600)
+    info = os.stat(directory)
+    if info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        raise Fail("the state directory %s must belong to you with mode 0700; nothing was done" % directory)
+    try:
+        fd = os.open(os.path.join(directory, name), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    except OSError as err:
+        raise Fail("cannot open the lock file (%s); nothing was done" % err.strerror)
     try:
         if timeout is None:
             fcntl.flock(fd, fcntl.LOCK_EX)
@@ -297,7 +310,7 @@ def target_entry(cfg, args):
 # --------------------------------------------------------------- provider
 
 def base_url():
-    base = os.environ.get("TRACK_API_BASE")
+    base = test_env("TRACK_API_BASE")  # a redirected provider exists only under the loopback simulator
     if not base:
         return DEFAULT_BASE
     u = urllib.parse.urlparse(base)
@@ -332,6 +345,7 @@ class Provider:
         self.base = base_url()
         self.cfg = cfg
         self._auth = None
+        self.deadline = None  # monotonic instant by which a whole sync cycle must be over
         # Loopback (tests) never goes through an environment proxy.
         no_proxy = urllib.parse.urlparse(self.base).hostname in LOOPBACK
         self.opener = urllib.request.build_opener(NoRedirect, *([urllib.request.ProxyHandler({})] if no_proxy else []))
@@ -347,23 +361,36 @@ class Provider:
         req = urllib.request.Request(self.base + path, data=data, method=method)
         req.add_header("Authorization", self._auth)
         req.add_header("Content-Type", "application/json")
+        timeout = 15
+        if self.deadline is not None:
+            timeout = min(15, self.deadline - time.monotonic())
+            if timeout <= 0:
+                raise Transient("the sync deadline passed", "network")
         try:
-            with self.opener.open(req, timeout=15) as resp:
-                text = resp.read().decode()
+            with self.opener.open(req, timeout=timeout) as resp:
+                chunks = []
+                while True:
+                    chunk = resp.read1(65536)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    if self.deadline is not None and time.monotonic() > self.deadline:
+                        raise Transient("the sync deadline passed while reading", "network")
+                text = b"".join(chunks).decode()
         except urllib.error.HTTPError as err:
             if err.code in (401, 403):
                 raise Rejected("credential rejected by the provider")
             if 300 <= err.code < 400:
                 raise Fail("provider redirected; refused")
             if err.code == 402:
-                reset = err.headers.get("X-Toggl-Quota-Resets-In")
-                raise Quota("provider quota exhausted" + ("; resets in %ss" % reset if reset else ""),
-                            int(reset) if reset and reset.isdigit() else None)
+                reset = err.headers.get("X-Toggl-Quota-Resets-In") or ""
+                secs = (86400 if len(reset) > 9 else min(int(reset), 86400)) if reset.isascii() and reset.isdigit() else None
+                raise Quota("provider quota exhausted" + ("; resets in %ss" % secs if secs is not None else ""), secs)
             if err.code == 429:
                 raise Transient("provider rate limit reached; retry shortly", "rate-limit")
             if err.code >= 500:
                 raise Transient("provider error (HTTP %d)" % err.code, "server")
-            raise Fail("provider error (HTTP %d)" % err.code)
+            raise Refused("provider error (HTTP %d)" % err.code, err.code)
         except (urllib.error.URLError, OSError, TimeoutError, http.client.HTTPException):
             raise Transient("provider unreachable", "network")
         try:
@@ -373,6 +400,17 @@ class Provider:
 
     def current(self):
         return self.call("GET", "/me/time_entries/current")
+
+    def entries_window(self, start, end):
+        """One read of the user's entries starting in [start, end]; a full page is treated as incomplete."""
+        rows = self.call("GET", "/me/time_entries?start_date=%s&end_date=%s" % (urllib.parse.quote(utc(start)), urllib.parse.quote(utc(end))))
+        if isinstance(rows, dict) and "items" in rows:
+            rows = rows["items"]
+        if not isinstance(rows, list):
+            raise Transient("unexpected answer to the entries read", "server")
+        if len(rows) >= PAGE_CAP:
+            raise Transient("the provider's answer may be incomplete (%d entries or more)" % PAGE_CAP, "incomplete")
+        return [e for e in rows if isinstance(e, dict)]
 
     def projects(self, wid):
         out, seen, page = [], set(), 1
@@ -1041,18 +1079,24 @@ def print_activity(cfg, state):
 
 # ------------------------------------------------------------------- sync
 # Publishing: closed local intervals become Track entries, never over anything the person did by hand.
-# Toggl has no idempotency key, so an operation record (state["ops"]) is written before each POST and cleared only
-# when the provider confirms the outcome: after a lost response, a crash or a timeout the entry is looked up by its
-# exact start, stop and project and re-sent only when provably absent. Before every mutation the current timer and the
-# entries around the window are read; anything not made by track (a manual timer, entry or late edit) wins: the
-# contested part leaves the closed list for state["activity"]["uncertain"] with its real bounds, and
-# state["external"] = {"kind": "manual"} suspends automation until `track resume`.
-# State kept for this: the map, the manual block, "access" (the cause of the last failure), "sync" (last success),
-# "ops" (operations awaiting confirmation) and the last SENT_KEEP published intervals, re-checked for late edits.
+# Policy: automation never modifies or deletes an entry after publishing it (no PUT, no DELETE anywhere). Toggl has
+# no idempotency key, so an operation record (state["ops"]) is written before each POST and cleared only when the
+# provider confirms the outcome: after a lost response, a crash or a timeout the entry is looked up by its exact
+# start, stop and project and re-sent only when provably absent.
+# One cycle = the current timer + one entries read, shared by every interval, then one POST per free interval. The
+# next cycle's read is the audit of what was published: an entry that is gone, differs in start, stop or project, or
+# overlaps something track did not create is never touched; its interval leaves the confirmed list for
+# state["activity"]["uncertain"] with its real bounds and the reason (deleted, edited, overlap), once, and
+# state["external"] = {"kind": "manual"} suspends automation until `track resume`. A cycle that detects any manual
+# timer, entry or edit publishes nothing else; after `track resume` every free part of a contested interval is
+# published as its own entry and only the overlap stays in review.
+# State kept for this: the map, the manual block, "access" (cause of the last failure), "sync" (last success),
+# "ops" (operations awaiting confirmation) and the published intervals of the last sync_recheck_hours (default 24).
 
-SENT_KEEP = 5
 FAR = datetime(9999, 12, 31, tzinfo=timezone.utc)
-DEFAULT_RESET = 3600  # a 402 without a readable reset header waits an hour
+DEFAULT_RESET = 3600  # a 402 without a readable reset waits an hour
+MAX_RESET = 86400
+SAFE_PATH = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"
 
 
 def knob(cfg, key, default, low, high):
@@ -1061,12 +1105,28 @@ def knob(cfg, key, default, low, high):
     return value if ok else default
 
 
+def crash_point(name):
+    """Test mode only: dies like a kill at a named point, to prove the operation record settles it."""
+    if test_env("TRACK_CRASH_AT") == name:
+        os._exit(137)
+
+
+def access_until(acc):
+    """When a recorded wait ends. A missing or malformed instant keeps the hold: the default wait from `since`."""
+    for key, extra in (("until", 0), ("since", DEFAULT_RESET)):
+        try:
+            return at(acc[key]) + timedelta(seconds=extra)
+        except (Fail, KeyError, TypeError, ValueError, AttributeError, OverflowError):
+            continue
+    return provider_now() + timedelta(seconds=DEFAULT_RESET)
+
+
 def hold_seconds():
     """Seconds left of a 402 wait, read from the state file; 0 when none (or the state is unreadable)."""
     try:
         acc = load_state().get("access") or {}
-        left = (at(acc["until"]) - provider_now()).total_seconds() if acc.get("cause") == "quota" else 0
-    except (Fail, KeyError, TypeError):
+        left = (access_until(acc) - provider_now()).total_seconds() if acc.get("cause") == "quota" else 0
+    except (Fail, OverflowError):
         return 0
     return max(0, int(left + 0.999))
 
@@ -1088,12 +1148,14 @@ def access_for(cfg, err):
     """(cause, retry-not-before) for a failure that changes how the provider may be reached, else None."""
     t = provider_now()
     if isinstance(err, Quota):
-        return "quota", t + timedelta(seconds=err.reset if err.reset is not None else DEFAULT_RESET)
+        return "quota", t + timedelta(seconds=min(err.reset if err.reset is not None else DEFAULT_RESET, MAX_RESET))
     if isinstance(err, Rejected):
         return "credential", None
     cool = timedelta(seconds=knob(cfg, "sync_cooldown_seconds", 300, 0, 86400))
     if isinstance(err, Keychain):
         return "keychain", t + cool
+    if isinstance(err, Refused):
+        return "rejected", t + cool
     if isinstance(err, Transient):
         return err.cause, t + cool
     return None
@@ -1101,30 +1163,32 @@ def access_for(cfg, err):
 
 def note_access(cfg, err):
     """Remembers a quota wait, a rejected credential or a locked Keychain seen by any command; never raises."""
-    found = access_for(cfg, err)
-    if found and not getattr(err, "held", False) and not isinstance(err, Transient):
+    if isinstance(err, (Quota, Rejected, Keychain)) and not getattr(err, "held", False):
         with contextlib.suppress(Fail, OSError):
-            record_access(cfg, *found, timeout=1)
+            record_access(cfg, *access_for(cfg, err), timeout=1)
 
 
 def access_text(cfg, acc):
-    until = acc.get("until")
-    wait = " until %s" % local_time(cfg, until) if until and at(until) > provider_now() else ""
+    wait = ""
+    if acc.get("cause") != "credential":
+        until = access_until(acc)
+        wait = " until %s" % until.astimezone(report_tz(cfg)).strftime("%H:%M:%S") if until > provider_now() else ""
     return {"quota": "provider quota exhausted; no calls%s" % wait,
             "credential": "credential rejected; sending suspended (fix it, then run track sync)",
             "keychain": "keychain locked or credential missing; sending suspended%s" % wait,
             "rate-limit": "provider rate limit reached; retrying%s" % wait,
             "network": "provider unreachable; retrying%s" % wait,
-            "server": "provider error; retrying%s" % wait}.get(acc.get("cause"), "cause unknown")
+            "server": "provider error; retrying%s" % wait,
+            "incomplete": "provider answer may be incomplete (a full page of entries); nothing sent%s" % wait,
+            "rejected": "provider rejected an interval; it was sent to review%s" % wait}.get(acc.get("cause"), "cause unknown")
 
 
 def access_hold(cfg, state, auto):
     """Why no request may be made now, or None. A manual `track sync` ignores everything but the quota wait."""
     acc = state.get("access") or {}
-    until = at(acc["until"]) if acc.get("until") else None
-    if acc.get("cause") == "quota" and until and provider_now() < until:
-        return access_text(cfg, acc)
-    if auto and (acc.get("cause") == "credential" or (until and provider_now() < until)):
+    cause = acc.get("cause")
+    waiting = bool(acc) and cause != "credential" and provider_now() < access_until(acc)
+    if (cause == "quota" and waiting) or (auto and (cause == "credential" or waiting)):
         return access_text(cfg, acc)
     return None
 
@@ -1140,10 +1204,6 @@ def block_manual(state, why):
 
 def closed_items(state):
     return (state.get("activity") or {}).get("closed", [])
-
-
-def pending_ids(state):
-    return [c["iid"] for c in sorted(closed_items(state), key=lambda c: c["start"]) if "sent" not in c and "iid" in c]
 
 
 def iid_of(item):
@@ -1165,32 +1225,27 @@ def span(entry):
 
 
 def plan(start, end, foreign):
-    """The largest part of [start, end) free of the foreign spans [(a, b, manual)]: (keep or None, contested parts, manual).
-
-    shortcut: only the largest free part is published; a smaller free part is contested too, never split in two entries."""
+    """Splits [start, end) around the foreign spans [(a, b, manual)]: (free parts, contested parts, manual involved)."""
     cuts = sorted((max(a, start), min(b, end), m) for a, b, m in foreign if a < end and b > start)
     if not cuts:
-        return (start, end), [], False
-    free, edge = [], start
+        return [(start, end)], [], False
+    free, lost, edge = [], [], start
     for a, b, _ in cuts:
         if a > edge:
             free.append((edge, a))
+        if b > max(a, edge):
+            lost.append((max(a, edge), b))
         edge = max(edge, b)
     if edge < end:
         free.append((edge, end))
-    keep = max(free, key=lambda p: p[1] - p[0]) if free else None
-    lost = [(start, end)] if keep is None else [p for p in ((start, keep[0]), (keep[1], end)) if p[1] > p[0]]
-    return keep, lost, any(m for _, _, m in cuts)
+    return free, lost, any(m for _, _, m in cuts)
 
 
 def read_world(prov, lo, hi):
-    """The current timer and the user's entries that could touch [lo, hi], in any project or workspace."""
+    """The current timer and the user's entries that could touch [lo, hi], in any project or workspace: one read."""
     cur = prov.current()
-    rows, problems = prov.time_entries(lo - LOOKBACK, hi)
-    if problems:
-        raise Transient("incomplete read of the provider's entries", "server")
-    world = [e for e in rows if not e.get("server_deleted_at")]
-    if isinstance(cur, dict) and (cur.get("id") is None or cur["id"] not in {e["id"] for e in world}):
+    world = [e for e in prov.entries_window(lo - LOOKBACK, hi) if not e.get("server_deleted_at")]
+    if isinstance(cur, dict) and (cur.get("id") is None or cur["id"] not in {e.get("id") for e in world}):
         world.append(cur)
     return world, cur if isinstance(cur, dict) else None
 
@@ -1203,137 +1258,162 @@ def commit(fn):
         save_state(state)
 
 
-def settle(state, iid, keep, lost, manual, op=None):
-    """Applies a decision about an interval: its kept bounds, the contested parts as uncertain windows, the manual
-    block and (before a POST) the operation record."""
+def find_closed(state, iid):
+    return next(c for c in state["activity"]["closed"] if c.get("iid") == iid)
+
+
+def to_review(state, item, start, end, why):
+    state["activity"]["closed"].remove(item)
+    window(state["activity"], start, end, why, item["project_id"])
+    (state.get("ops") or {}).pop(item.get("iid"), None)
+
+
+def split(state, iid, free, lost, manual):
+    """A contested interval: the contested parts to review, each free part kept as its own interval for later."""
     act = state["activity"]
-    item = next(c for c in act["closed"] if c.get("iid") == iid)
-    if lost:
-        if keep is None:
-            act["closed"].remove(item)
-            (state.get("ops") or {}).pop(iid, None)  # provably absent and now contested whole: nothing awaits an outcome
-        else:
-            item.update(start=utc(keep[0]), end=utc(keep[1]))
-        for a, b in lost:
-            window(act, a, b, "manual" if manual else "overlap", item["project_id"])
-        if manual:
-            block_manual(state, "a manual entry overlaps the interval")
-    if op:
-        state.setdefault("ops", {})[iid] = op
+    item = find_closed(state, iid)
+    where = act["closed"].index(item)
+    act["closed"].remove(item)
+    (state.get("ops") or {}).pop(iid, None)
+    for n, (a, b) in enumerate(free):
+        child = {"project_id": item["project_id"], "start": utc(a), "end": utc(b), "reason": item["reason"]}
+        child["iid"] = iid_of(child)
+        act["closed"].insert(where + n, child)
+    for a, b in lost:
+        window(act, a, b, "manual" if manual else "overlap", item["project_id"])
+    block_manual(state, "a manual entry overlaps the interval")
+
+
+def flag(state, iid, why):
+    item = find_closed(state, iid)
+    to_review(state, item, item["start"], item["end"], why)
+    block_manual(state, "a published interval was %s" % why)
 
 
 def mark_sent(state, iid, eid):
-    closed = state["activity"]["closed"]
-    next(c for c in closed if c.get("iid") == iid)["sent"] = eid
+    find_closed(state, iid)["sent"] = eid
     (state.get("ops") or {}).pop(iid, None)
-    for old in [c for c in closed if "sent" in c][:-SENT_KEEP]:
-        closed.remove(old)
 
 
-def entry_path(cfg, eid=None):
-    return "/workspaces/%s/time_entries%s" % (cfg["workspace_id"], "/%s" % eid if eid is not None else "")
+def entry_path(cfg):
+    return "/workspaces/%s/time_entries" % cfg["workspace_id"]
 
 
-def fix_own(cfg, prov, entry, keep):
-    """Brings an entry track made to `keep` (shortened, or removed when nothing of it is free)."""
-    if keep is None:
-        send(cfg, prov, "DELETE", entry_path(cfg, entry["id"]))
-    elif span(entry) != keep:
-        send(cfg, prov, "PUT", entry_path(cfg, entry["id"]), {
-            "workspace_id": cfg["workspace_id"], "start": utc(keep[0]), "stop": utc(keep[1]),
-            "duration": int((keep[1] - keep[0]).total_seconds())})
-
-
-def reconcile(cfg, prov, iid, ctx):
-    """One attempt at one closed interval (or, with iid None, a re-check of the recently published ones).
-    Raises Transient when the attempt should be repeated; every repeat starts with a read."""
-    live = writing(cfg)
+def reconcile_cycle(cfg, prov, ctx):
+    """One attempt at everything publishable. Raises Transient when it should be repeated; every repeat starts with a
+    read. Returns after publishing, or after recording what a manual intervention contests (and publishing nothing)."""
+    live, t = writing(cfg), provider_now()
     with state_lock():
         state = load_state()
     items = closed_items(state)
-    item = next((c for c in items if iid and c.get("iid") == iid and "sent" not in c), None)
-    sent = [c for c in items if "sent" in c][-SENT_KEEP:]
-    if (iid and item is None) or not (item or sent):
+    pending = sorted((c for c in items if "sent" not in c), key=lambda c: c["start"])
+    window_h = timedelta(hours=knob(cfg, "sync_recheck_hours", 24, 1, 720))
+    recheck = [c for c in items if "sent" in c and at(c["end"]) >= t - window_h]
+    if not (pending or recheck):
         return
-    subjects = ([item] if item else []) + sent
+    subjects = pending + recheck
     world, cur = read_world(prov, min(at(c["start"]) for c in subjects), max(at(c["end"]) for c in subjects))
     ctx["reached"] = True
     ids, by_id = known_ids(state), {e["id"]: e for e in world if e.get("id") is not None}
-
-    op = (state.get("ops") or {}).get(iid) if item else None
-    if op:  # an earlier attempt may have written the entry even though its answer never arrived
-        want = (at(op["start"]), at(op["stop"]))
-        found = next((e for e in world if e.get("id") not in ids and e.get("id") is not None
-                      and e.get("project_id") == op["project_id"] and e.get("created_with", CREATED_WITH) == CREATED_WITH
-                      and span(e) == want), None)
-        if found:
-            ids.add(found["id"])
-            by_id[found["id"]] = found
-            if live:
-                commit(lambda st: mark_sent(st, iid, found["id"]))
-            item["sent"] = found["id"]
-            sent.append(item)
-            item = None
-            print("sync: found the entry of an unanswered request; not sent again")
+    changes, blocked = [], False
 
     def foreign(a, b):
         return [(*span(e), e.get("created_with") != CREATED_WITH) for e in world
                 if e.get("id") not in ids and span(e)[0] < b and span(e)[1] > a]
 
-    if live and isinstance(cur, dict) and not cur.get("stop") and cur.get("id") not in ids \
-            and cur.get("created_with") != CREATED_WITH and not manual_block(state):
-        commit(lambda st: block_manual(st, "a manual timer is running"))
+    if isinstance(cur, dict) and not cur.get("stop") and cur.get("id") not in ids and cur.get("created_with") != CREATED_WITH:
+        changes.append(lambda st: block_manual(st, "a manual timer is running"))
+        blocked = True
         print("sync: a manual timer is running; automation is suspended until track resume")
 
-    for s in sent:  # a late manual edit, or a manual start between our read and our write
+    for s in recheck:  # published entries are compared with exactly what was sent, and never touched
+        a, b = at(s["start"]), at(s["end"])
         entry = by_id.get(s["sent"])
-        if entry is None:  # shortcut: a published entry deleted by hand is not detected
+        if entry is None:
+            why = "deleted"
+        elif span(entry) != (a, b) or entry.get("project_id") != s["project_id"]:
+            why = "edited"
+        elif foreign(a, b):
+            why = "overlap"
+        else:
             continue
-        keep, lost, manual = plan(at(s["start"]), at(s["end"]), foreign(at(s["start"]), at(s["end"])))
-        if not lost:
-            continue
-        print("sync: a manual entry overlaps a published interval; the contested part goes to review")
-        fix_own(cfg, prov, entry, keep)
-        if live:
-            commit(lambda st, s=s: settle(st, s["iid"], keep, lost, manual))
+        print("sync: a published interval was %s by hand; it goes to review" % why)
+        changes.append(lambda st, iid=s["iid"], why=why: flag(st, iid, why))
+        blocked = True
 
-    if item is None:
+    todo = []
+    for it in pending:
+        iid, a, b = it["iid"], at(it["start"]), at(it["end"])
+        op = (state.get("ops") or {}).get(iid)
+        found = None
+        if op:  # an earlier attempt may have written the entry even though its answer never arrived
+            want = (at(op["start"]), at(op["stop"]))
+            found = next((e for e in world if e.get("id") not in ids and e.get("id") is not None
+                          and e.get("project_id") == op["project_id"] and e.get("created_with", CREATED_WITH) == CREATED_WITH
+                          and span(e) == want), None)
+        if found:
+            ids.add(found["id"])
+            changes.append(lambda st, iid=iid, eid=found["id"]: mark_sent(st, iid, eid))
+            print("sync: found the entry of an unanswered request; not sent again")
+            continue
+        free, lost, manual = plan(a, b, foreign(a, b))
+        if lost:
+            for x, y in lost:
+                print("sync: contested %s-%s %s; it goes to review" % (local_time(cfg, utc(x)), local_time(cfg, utc(y)),
+                                                                        "(manual entry)" if manual else "(overlap)"))
+            changes.append(lambda st, iid=iid, free=free, lost=lost, manual=manual: split(st, iid, free, lost, manual))
+            blocked = True
+        else:
+            todo.append(it)
+    if live and changes:
+        commit(lambda st: [f(st) for f in changes])
+    if blocked:
+        print("sync: manual intervention detected; nothing else is published in this cycle")
         return
-    start, end = at(item["start"]), at(item["end"])
-    keep, lost, manual = plan(start, end, foreign(start, end))
-    for a, b in lost:
-        print("sync: contested %s-%s %s; it goes to review" % (local_time(cfg, utc(a)), local_time(cfg, utc(b)),
-                                                                "(manual entry)" if manual else "(overlap)"))
-    entry = next((e for e in cfg["projects"] if e.get("project_id") == item["project_id"]), None)
-    if entry is None:
-        print("sync: a closed interval belongs to a project that is no longer in the map; left pending")
-        return
-    if keep is None:
+
+    for it in todo:
+        iid = it["iid"]
+        entry = next((e for e in cfg["projects"] if e.get("project_id") == it["project_id"]), None)
+        if entry is None:
+            continue
+        a, b = at(it["start"]), at(it["end"])
+        body = new_entry(cfg, entry, start=utc(a), stop=utc(b), duration=int((b - a).total_seconds()))
         if live:
-            commit(lambda st: settle(st, iid, None, lost, manual))
-        return
-    body = new_entry(cfg, entry, start=utc(keep[0]), stop=utc(keep[1]), duration=int((keep[1] - keep[0]).total_seconds()))
-    if live:
-        commit(lambda st: settle(st, iid, keep, lost, manual, op=body))
-    made = send(cfg, prov, "POST", entry_path(cfg), body)
-    if live:
-        if not isinstance(made, dict) or made.get("id") is None:
-            raise Transient("uncertain result; the entry is looked up before anything is sent again", "server")
-        commit(lambda st: mark_sent(st, iid, made["id"]))
-        ctx["posted"] = True
-        print("sync: published %s-%s" % (local_time(cfg, body["start"]), local_time(cfg, body["stop"])))
+            commit(lambda st: st.setdefault("ops", {}).__setitem__(iid, body))
+        crash_point("before_post")
+        try:
+            made = send(cfg, prov, "POST", entry_path(cfg), body)
+        except Refused as err:  # not written, so provably absent: review it and go on with the next interval
+            commit(lambda st: to_review(st, find_closed(st, iid), it["start"], it["end"],
+                                        "rejected by the provider (HTTP %d)" % err.code))
+            ctx["refused"] = err
+            print("sync: the provider rejected an interval (HTTP %d); it goes to review" % err.code)
+            continue
+        if live:
+            crash_point("after_response")
+            if not isinstance(made, dict) or made.get("id") is None:
+                raise Transient("uncertain result; the entry is looked up before anything is sent again", "server")
+            commit(lambda st: mark_sent(st, iid, made["id"]))
+            print("sync: published %s-%s" % (local_time(cfg, body["start"]), local_time(cfg, body["stop"])))
 
 
 def sync_cycle(cfg, args):
     live, prov, ctx = writing(cfg), Provider(cfg), {}
+    deadline = time.monotonic() + knob(cfg, "sync_budget_seconds", 120, 1, 3600)
+    prov.deadline = deadline  # one overall bound: a slow server cannot hold the lock
+    window_h = timedelta(hours=knob(cfg, "sync_recheck_hours", 24, 1, 720))
     with state_lock():
         state = load_state()
         run_events(cfg, state, final=(now(), None))
-        fresh = [c for c in closed_items(state) if "iid" not in c]
-        for c in fresh:
-            c["iid"] = iid_of(c)
-        if fresh:
-            save_state(state)
+        act, t = state.get("activity") or {}, provider_now()
+        mapped = {e.get("project_id") for e in cfg["projects"]}
+        for c in list(act.get("closed", [])):
+            c.setdefault("iid", iid_of(c))
+            if "sent" in c and at(c["end"]) < t - window_h:  # past the re-check window: forgotten
+                act["closed"].remove(c)
+            elif "sent" not in c and c["project_id"] not in mapped:  # no project to publish to: review once, no requests
+                to_review(state, c, c["start"], c["end"], "project not in the map")
+        save_state(state)
     hold = access_hold(cfg, state, args.auto)
     if hold:
         print("sync: %s" % hold)
@@ -1342,28 +1422,18 @@ def sync_cycle(cfg, args):
         print("sync: manual intervention detected; nothing is published until track resume")
         return 0
     attempts = int(knob(cfg, "sync_attempts", 3, 1, 10))
-    spacing = knob(cfg, "sync_spacing_seconds", 5, 0, 600)
-    budget = time.monotonic() + knob(cfg, "sync_budget_seconds", 120, 1, 3600)
-    done, failures = set(), 0
+    spacing, failures = knob(cfg, "sync_spacing_seconds", 5, 0, 600), 0
     while True:
         try:
-            while True:
-                with state_lock():
-                    state = load_state()
-                todo = [i for i in pending_ids(state) if i not in done]
-                if not todo or manual_block(state) or time.monotonic() > budget:
-                    break
-                reconcile(cfg, prov, todo[0], ctx)
-                done.add(todo[0])
-            if ctx.get("posted") or (not args.auto and any("sent" in c for c in closed_items(state))):
-                reconcile(cfg, prov, None, ctx)
+            reconcile_cycle(cfg, prov, ctx)
             break
         except Transient as err:
             failures += 1
-            if failures >= attempts:
-                found = access_for(cfg, err)
-                record_access(cfg, *found)
-                print("sync: %s after %d attempts; %d interval(s) stay pending" % (clean(err), failures, len(pending_ids(state))))
+            if failures >= attempts or err.cause == "incomplete" or time.monotonic() >= deadline:
+                record_access(cfg, *access_for(cfg, err))
+                with state_lock():
+                    left = len([c for c in closed_items(load_state()) if "sent" not in c])
+                print("sync: %s after %d attempt(s); %d interval(s) stay pending" % (clean(err), failures, left))
                 return 1
             time.sleep(spacing * failures)
         except (Quota, Rejected, Keychain) as err:
@@ -1375,15 +1445,21 @@ def sync_cycle(cfg, args):
             st.pop("access", None)
             st["sync"] = {"last_ok": utc(provider_now())}
         commit(ok)
+    if ctx.get("refused"):
+        record_access(cfg, *access_for(cfg, ctx["refused"]))
+        return 1
     return 0
 
 
 def cmd_sync(cfg, args):
+    wait = 0.3 if args.auto else knob(cfg, "sync_lock_wait_seconds", 30, 0, 600)
     try:
-        with state_lock(timeout=0.3 if args.auto else None, name="sync.lock"):  # one publisher at a time
+        with state_lock(timeout=wait, name="sync.lock"):  # one publisher at a time
             return sync_cycle(cfg, args)
     except Busy:
-        return 0
+        if not args.auto:
+            print("sync: another sync is running; try again shortly")
+        return 0 if args.auto else 1
 
 
 def cmd_auto(cfg, args):
@@ -1394,23 +1470,36 @@ def cmd_auto(cfg, args):
     return 0
 
 
+def spawn_params():
+    """The detached sync starts from "/" with HOME and a fixed PATH only, so no repository path travels in PWD or
+    OLDPWD. Test mode adds the TRACK_* and FAKE_* variables and the caller's PATH (the fake Keychain lives there)."""
+    env = {"HOME": home(), "PATH": SAFE_PATH}
+    if os.environ.get("TRACK_TEST") == "1":
+        env["PATH"] = os.environ.get("PATH", SAFE_PATH)
+        env.update({k: v for k, v in os.environ.items() if k.startswith(("TRACK_", "FAKE_"))})
+    return "/", env
+
+
 def maybe_spawn(cfg):
     """After a transition: start a detached, bounded `track sync --auto` when there is something to publish. The shell
     never waits for it; a failed start is silent (the next transition or track sync tries again)."""
     if test_env("TRACK_SPAWN_SYNC") == "0" or not writing(cfg):
         return
     state = load_state()
-    if state.get("auto", True) is False or manual_block(state) or not any("sent" not in c for c in closed_items(state)) \
-            or access_hold(cfg, state, True):
+    mapped = {e.get("project_id") for e in cfg["projects"]}
+    if state.get("auto", True) is False or manual_block(state) or access_hold(cfg, state, True) \
+            or not any("sent" not in c and c.get("project_id") in mapped for c in closed_items(state)):
         return
+    cwd, env = spawn_params()
     subprocess.Popen([sys.executable, os.path.realpath(__file__), "sync", "--auto"], stdin=subprocess.DEVNULL,
-                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True)
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True,
+                     cwd=cwd, env=env)
 
 
 def print_sync(cfg, state):
     pending = len([c for c in closed_items(state) if "sent" not in c])
     acc = state.get("access") or {}
-    if acc and not (acc.get("cause") == "quota" and acc.get("until") and at(acc["until"]) <= provider_now()):
+    if acc and not (acc.get("cause") == "quota" and access_until(acc) <= provider_now()):
         print("sync: %s (since %s)" % (access_text(cfg, acc), local_time(cfg, acc["since"])))
     if pending:
         print("sync: pending %d closed interval(s) not yet published" % pending)
