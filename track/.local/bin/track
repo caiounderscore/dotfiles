@@ -2429,7 +2429,13 @@ def main(argv):
                 return 0  # no map: nothing to show, nothing to say in a prompt
         cfg = load_config()
         if args.cmd in MUTATING:
-            with state_lock():
+            with contextlib.ExitStack() as locks:
+                if args.cmd == "add" and writing(cfg):  # sync.lock first, as sync takes it, so a sync's stale read cannot publish the same span again
+                    try:
+                        locks.enter_context(state_lock(timeout=knob(cfg, "sync_lock_wait_seconds", 30, 0, 600), name="sync.lock"))
+                    except Busy:
+                        raise Fail("a sync is running; try again shortly")
+                locks.enter_context(state_lock())
                 rc = args.fn(cfg, args)
             if args.cmd in ("pause", "stop"):
                 with contextlib.suppress(Fail, OSError):
