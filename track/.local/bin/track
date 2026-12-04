@@ -19,7 +19,6 @@ import http.client
 import json
 import os
 import re
-import shutil
 import stat
 import struct
 import subprocess
@@ -39,7 +38,7 @@ CREATED_WITH = "dotfiles-track"
 MANIFEST = ".task-workspace.json"
 MUTATING = {"start", "stop", "pause", "resume", "switch", "add", "auto"}
 SIGNAL_SOURCES = ("zsh", "claude", "codex")
-SIGNAL_KINDS = ("command", "prompt", "tool", "stop", "open", "chpwd", "focus", "exit")
+SIGNAL_KINDS = ("command", "prompt", "exit")
 WORK_KINDS = ("command", "prompt")  # the only signals that prove interactive work
 IDLE_SECONDS = 600
 FOCUS_HOLD = ("paused", "breakDue", "overlayActive")
@@ -1572,11 +1571,9 @@ def cmd_review(cfg, args):
             run_events(cfg, state, final=(now(), None))
         review_list(cfg, state)
         return 0
-    chosen = [bool(args.discard), bool(args.confirm), bool(args.part), bool(args.share)]
+    chosen = [bool(args.discard), bool(args.confirm), bool(args.part)]
     if sum(chosen) != 1 or (args.first_minutes is not None and not args.confirm):
         raise Fail("give exactly one of --confirm PROJECT [--first-minutes N], --part PROJECT START END (repeatable) or --discard")
-    if args.share:
-        raise Fail("a proportion does not say which minutes belong to which project; the item stays open (give bounds with --part)")
     if not re.fullmatch(r"[0-9a-f]{16}", args.id):
         raise Fail("a review id is 16 hex digits (see track review)")
     with state_lock():
@@ -2239,7 +2236,7 @@ def cmd_indicator(cfg, args):
         act, ext, acc = state.get("activity") or {}, state.get("external") or {}, state.get("access") or {}
         iv, auto = act.get("interval"), state.get("auto", True) is not False
         if ext.get("kind"):
-            head = "%s timer %s manual" % ("manual" if ext["kind"] == "manual" else "onsite", short(int((t - at(ext["since"])).total_seconds())))
+            head = "manual timer %s manual" % (short(int((t - at(ext["since"])).total_seconds())))
         elif iv:
             entry = next((e for e in cfg["projects"] if e.get("project_id") == iv["project_id"]), {})
             head = "%s %s %s %s %s" % ("local" if writing(cfg) else "observing", label(cfg, iv["project_id"]),
@@ -2355,7 +2352,6 @@ def main(argv):
     vp.add_argument("--confirm", metavar="PROJECT")
     vp.add_argument("--first-minutes", type=int, metavar="N")
     vp.add_argument("--part", nargs=3, action="append", metavar=("PROJECT", "START", "END"))
-    vp.add_argument("--share", action="append", metavar="PROJECT=N", help="a proportion alone is always refused")
     vp.add_argument("--discard", action="store_true")
     vp.set_defaults(fn=cmd_review)
     lp = sub.add_parser("allowance")
