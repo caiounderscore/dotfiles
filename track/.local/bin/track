@@ -1897,11 +1897,20 @@ def cmd_pause(cfg, args):
         return 0
     if not owned(state, cur):
         raise Fail("the running timer was not started by track; it is left alone")
-    stop_owned(cfg, prov, cur)
     if writing(cfg):
-        state.pop("cli_timer", None)
+        # Recorded before the stop: if the response is lost after Toggl stopped the timer, resume still knows the pause.
         state["manual_pause"] = {"project_id": cur.get("project_id"), "paused_at": utc(provider_now())}
         block_manual(state, "track pause")  # signals must not open intervals while paused; resume, start or stop lifts it
+        save_state(state)
+    try:
+        stop_owned(cfg, prov, cur)
+    except Fail as err:
+        if writing(cfg) and not (isinstance(err, Transient) and not err.absent):  # a definite failure: nothing was stopped
+            end_pause(state)
+            save_state(state)
+        raise
+    if writing(cfg):
+        state.pop("cli_timer", None)
         save_state(state)
         print("paused; the elapsed period is kept in the stopped entry")
     return 0
