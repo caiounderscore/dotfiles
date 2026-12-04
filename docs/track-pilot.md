@@ -27,8 +27,11 @@ Keep `"writing"` false until the open billing tickets in the tracker are resolve
    `jq '.writing' ~/.config/track/config.json` prints `false` or `null`.
 3. `track setup` (preview of links by ID), then `track setup --hooks` (preview) and only after reading it
    `track setup --hooks --apply` (makes private `*.track-backup-<time>` copies of `~/.claude/settings.json` and
-   `~/.codex/hooks.json`). Link the packages with `stow --simulate --verbose track zsh` first, then without
-   `--simulate`. Open new tabs afterwards so `~/.track-hooks.zsh` loads.
+   `~/.codex/hooks.json`). Link the packages the way `bootstrap.sh` does (from the repository root, so `--dir` is
+   the repository and `--target` is `$HOME`, never the parent of the current directory): `REPO_DIR=$(git rev-parse --show-toplevel)`,
+   then `stow --simulate --verbose=2 --no-folding --dir="$REPO_DIR" --target="$HOME" track` and
+   `stow --simulate --verbose=2 --dir="$REPO_DIR" --target="$HOME" zsh`, and only after reading both, the same two
+   commands with `--verbose=1` and without `--simulate`. Open new tabs afterwards so `~/.track-hooks.zsh` loads.
 
 ## Steps
 
@@ -78,9 +81,14 @@ undocumented variables: record them in the table above before relying on them.
 ## Rollback
 
 1. `track auto disable` (stops new automatic starts; manual entries and pending items are kept).
-2. Restore the hooks from the backups `track setup --hooks --apply` made: copy each
-   `~/.claude/settings.json.track-backup-<time>` and `~/.codex/hooks.json.track-backup-<time>` over its original
-   (`<time>` is the stamp in the file name; `ls ~/.claude/settings.json.track-backup-*`).
+2. Undo the hooks `track setup --hooks --apply` added. Do not copy a backup over the live file blindly: that erases
+   anything added since. For each of `~/.claude/settings.json` and `~/.codex/hooks.json`, run
+   `diff <file>.track-backup-<time> <file>` (`<time>` is the stamp in the backup name). If only track's entry differs,
+   copy the backup over the file. Otherwise keep a copy of the current file (`cp <file> <file>.pre-undo`) and remove
+   only track's entries, which are the `UserPromptSubmit` hooks whose command starts with the text in `PREFIX` below
+   (`HOOK_PREFIX` in `track/.local/bin/track`):
+   `jq --arg p "$PREFIX" '.hooks.UserPromptSubmit |= (map(.hooks |= map(select(.command | startswith($p) | not))) | map(select(.hooks | length > 0)))' <file> > <file>.new && mv <file>.new <file>`
+   with `PREFIX='"$HOME/.local/bin/track" signal --source '` (literal text, single quotes).
 3. Remove the `~/.track-hooks.zsh` link (`stow -D zsh` unlinks the whole package; unlink only that file if you want to
    keep the others) and open new tabs.
 4. Leave `"writing"` false. State stays in `~/.agents/state/track/`; it is untracked and safe to keep.
