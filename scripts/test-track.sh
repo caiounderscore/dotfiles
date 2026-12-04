@@ -48,6 +48,7 @@ readonly STATE_FILE="$TEST_HOME/.agents/state/track/state.json"
 SERVER_PIDS=()
 
 mkdir -p -- "$TEST_HOME/.config/track" "$STUBS" "$TEST_HOME/projects"
+: >"$TEST_HOME/.track-test-sandbox"  # test mode refuses a HOME without this marker
 printf '%s\n' "$TOKEN" >"$TOKEN_FILE"
 : >"$SECURITY_LOG"
 
@@ -251,7 +252,7 @@ run_in() {
   # TRACK_NOW_T, TRACK_TAB_T and TRACK_FOREGROUND_T inject the clock, the tab and the platform's foreground metadata;
   # FocusBreaks is read from a directory that does not exist unless a test points FOCUS_DIR at the real coordinator's.
   (cd -- "$dir" && HOME="$TEST_HOME" PATH="$STUBS:$PATH" TRACK_API_BASE="${TRACK_API_BASE_OVERRIDE:-$SIM_URL/api/v9}" \
-    TRACK_TEST="${TRACK_TEST_T-$TRACK_TEST}" TRACK_TTY="${TRACK_TTY_T:-}" \
+    TRACK_TEST="${TRACK_TEST_T-$TRACK_TEST}" TRACK_SECURITY="$STUBS/security" TRACK_TTY="${TRACK_TTY_T:-}" \
     TRACK_NOW="${TRACK_NOW_T:-}" TRACK_TAB="${TRACK_TAB_T:-}" TRACK_FOREGROUND="${TRACK_FOREGROUND_T:-}" \
     TRACK_FOCUSBREAKS_DIR="${FOCUS_DIR:-$TEST_ROOT_REAL/no-focusbreaks}" \
     TRACK_SPAWN_SYNC="${SPAWN_T:-0}" TRACK_CRASH_AT="${CRASH_AT_T:-}" FAKE_LOCK_FILE="$TEST_ROOT_REAL/keychain.locked" \

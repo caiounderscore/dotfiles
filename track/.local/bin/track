@@ -98,6 +98,8 @@ def config_path():
 
 
 def state_path():
+    if os.environ.get("TRACK_TEST") == "1" and not os.path.exists(os.path.join(home(), ".track-test-sandbox")):
+        raise Fail("test mode runs only in a sandbox HOME (the suite creates ~/.track-test-sandbox there)")
     return os.path.join(home(), ".agents", "state", "track", "state.json")
 
 
@@ -339,9 +341,14 @@ def read_token(cfg):
     kc = cfg.get("keychain") or {}
     if not all(isinstance(kc.get(k), str) and kc[k] for k in ("service", "account")):
         raise Keychain("credential unavailable (the map needs a keychain service and account)")
+    keychain = "security"
+    if os.environ.get("TRACK_TEST") == "1":  # never the real Keychain: only a stub the suite names, else a fixed credential
+        keychain = test_env("TRACK_SECURITY")
+        if not keychain:
+            return "track-test-credential"
     try:
         out = subprocess.run(
-            ["security", "find-generic-password", "-s", kc["service"], "-a", kc["account"], "-w"],
+            [keychain, "find-generic-password", "-s", kc["service"], "-a", kc["account"], "-w"],
             capture_output=True, text=True, timeout=15)
     except (OSError, subprocess.SubprocessError):
         raise Keychain("credential unavailable")
