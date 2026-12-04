@@ -1351,9 +1351,11 @@ def split(state, iid, free, lost, manual):
     block_manual(state, "a manual entry overlaps the interval")
 
 
-def flag(state, iid, why):
+def flag(state, iid, why, spans=()):
     item = find_closed(state, iid)
     to_review(state, item, item["start"], item["end"], why)
+    if spans:  # the published entry stays in the books except for the contested spans, until the review is decided
+        state["activity"]["uncertain"][-1].update(sent=item["sent"], contested=[[utc(a), utc(b)] for a, b in spans])
     block_manual(state, "a published interval was %s" % why)
 
 
@@ -1411,7 +1413,8 @@ def reconcile_cycle(cfg, prov, ctx):
         else:
             continue
         print("sync: a published interval was %s by hand; it goes to review" % why)
-        changes.append(lambda st, iid=s["iid"], why=why: flag(st, iid, why))
+        spans = plan(a, b, foreign(a, b, s["sent"]))[1] if why == "overlap" else []
+        changes.append(lambda st, iid=s["iid"], why=why, spans=spans: flag(st, iid, why, spans))
         blocked = True
 
     todo = []
@@ -2047,6 +2050,12 @@ def rate_for(cfg, client_id, modality, day):
         return None
 
 
+def held_spans(state):
+    """{published entry id: contested spans} of the review windows that keep one: that time is not yet confirmed."""
+    return {w["sent"]: [(at(x), at(y)) for x, y in w["contested"]]
+            for w in (state.get("activity") or {}).get("uncertain", []) if w.get("sent") is not None and w.get("contested")}
+
+
 def cmd_report(cfg, args):
     if args.kind == "espelho" and not args.client:
         raise Fail("espelho requires --client: the mirror is a document for one client")
@@ -2065,7 +2074,12 @@ def cmd_report(cfg, args):
     except Fail as err:
         problems.append("current timer unavailable (%s)" % err)
     filtered = bool(args.client or args.project)
-    segs, opens, skipped, outside = [], [], 0, [0, 0]
+    segs, opens, held, skipped, outside = [], [], [], 0, [0, 0]
+    try:
+        spans = held_spans(load_state())
+    except Fail as err:
+        spans = {}
+        problems.append("local state unreadable, contested time may be counted (%s)" % err)
     for e in entries:
         if e.get("server_deleted_at"):
             continue
@@ -2090,9 +2104,11 @@ def cmd_report(cfg, args):
         if client is not None and not (wanted(args.client, cid, client) and wanted(args.project, pid, project)):
             continue
         mod, why = modality_of(cfg, e)
-        seg = dict(id=e["id"], cid=cid, project=project, a=a, b=b, mod=mod, why=why, secs=int((b - a).total_seconds()),
-                   day=begin.astimezone(tz).strftime("%Y-%m-%d"))
-        (opens if running else segs).append(seg)
+        free, lost, _ = plan(a, b, [(x, y, True) for x, y in spans.get(e["id"], [])])
+        for fa, fb in free:
+            (opens if running else segs).append(dict(id=e["id"], cid=cid, project=project, a=fa, b=fb, mod=mod, why=why,
+                                                     secs=int((fb - fa).total_seconds()), day=begin.astimezone(tz).strftime("%Y-%m-%d")))
+        held += [(project, x, y) for x, y in lost]
     if skipped:
         problems.append("%d unreadable or inconsistent entries ignored" % skipped)
     segs.sort(key=lambda s: (s["a"], s["id"]))
@@ -2160,6 +2176,10 @@ def cmd_report(cfg, args):
         print("Em aberto (fora do total confirmado):")
         for s in opens:
             print("  %s  desde %s  %s" % (s["project"], local(s["a"], "%d/%m/%Y %H:%M:%S"), fmt_dur(s["secs"])))
+    if held:
+        print("Em revisão (fora do total confirmado):")
+        for project, x, y in sorted(held, key=lambda h: h[1]):
+            print("  %s  %s-%s  %s" % (project, local(x, "%d/%m/%Y %H:%M:%S"), local(y, "%H:%M:%S"), fmt_dur(int((y - x).total_seconds()))))
     return 2 if problems else 0
 
 
@@ -2227,6 +2247,7 @@ def cmd_allowance(cfg, args):
     with state_lock():
         state = load_state()
         run_events(cfg, state, final=(t, None))
+        spans = held_spans(state)
         act = state.get("activity") or {}
         for c in act.get("closed", []) + ([dict(act["interval"], end=act["interval"]["last"])] if act.get("interval") else []):
             lo, hi = max(at(c["start"]), p_start), min(at(c["end"]), p_end)
@@ -2252,7 +2273,9 @@ def cmd_allowance(cfg, args):
                 continue
             lo, hi = max(begin, p_start), min(finish, p_end)
             if hi > lo:
-                (extra if running else confirmed).append((lo, hi))  # a running timer is not confirmed yet
+                free, lost, _ = plan(lo, hi, [(x, y, True) for x, y in spans.get(e.get("id"), [])])
+                (extra if running else confirmed).extend(free)  # a running timer is not confirmed yet
+                extra.extend(lost)  # contested, in review: estimated, never confirmed
     except Fail as err:
         problems.append("Track unavailable (%s)" % err)
         confirmed = None
