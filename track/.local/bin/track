@@ -302,6 +302,8 @@ def resolve(cfg, path):
         repos = task_repositories(root, manifest)
         if repos is None:
             return None, None, "task manifest is inconsistent"
+        if path != root and not any(under(path, r) for r in repos):
+            return None, None, "path is inside the task root but not in one of its repositories"
         found = {}
         for repo in repos:
             e, h = resolve_repo(cfg, repo)
