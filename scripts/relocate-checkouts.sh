@@ -123,6 +123,10 @@ trap 'exit 143' TERM
 
 blockers=()
 block() { blockers+=("$1"); }
+# The rollback record and the temp files must stay put while the source moves.
+for keep in "$rollback_base" "${HOME%/}" "$tmp"; do
+  ! in_src "$keep" || block "source contains $keep, which must not move with it"
+done
 
 # ---------------------------------------------------------------- discovery
 : >"$tmp/mains"
