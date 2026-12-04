@@ -8,6 +8,7 @@ brew "stow"
 # Shell / editor / file manager referenced by the configs
 brew "vim"
 brew "yazi"
+brew "glow" # yazi markdown previewer
 brew "nvm"
 brew "fzf"
 brew "tuicr"
