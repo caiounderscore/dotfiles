@@ -124,7 +124,13 @@ trap 'exit 143' TERM
 blockers=()
 block() { blockers+=("$1"); }
 # The rollback record and the temp files must stay put while the source moves.
-for keep in "$rollback_base" "${HOME%/}" "$tmp"; do
+# Compared by physical path too: a symlinked ~/.local/state or TMPDIR may point into the source.
+phys() {
+  local p="$1" tail=""
+  while [[ ! -d "$p" && "$p" != / ]]; do tail="/${p##*/}$tail"; p="${p%/*}"; [[ -n "$p" ]] || p=/; done
+  printf '%s%s' "$(cd -P -- "$p" && pwd -P)" "$tail"
+}
+for keep in "$rollback_base" "${HOME%/}" "$tmp" "$(phys "$rollback_base")" "$(phys "$tmp")"; do
   ! in_src "$keep" || block "source contains $keep, which must not move with it"
 done
 
