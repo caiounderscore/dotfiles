@@ -423,7 +423,7 @@ class Provider:
             if err.code == 429:
                 raise Transient("provider rate limit reached; retry shortly", "rate-limit", absent=True)
             if err.code >= 500:
-                raise Transient("provider error (HTTP %d)" % err.code, "server", absent=True)
+                raise Transient("provider error (HTTP %d)" % err.code, "server")  # a gateway may answer after the origin stored it
             raise Refused("provider error (HTTP %d)" % err.code, err.code)
         except (urllib.error.URLError, OSError, TimeoutError, http.client.HTTPException):
             raise Transient("provider unreachable", "network")
