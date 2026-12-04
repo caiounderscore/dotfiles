@@ -4,6 +4,8 @@ Checklist for criterion A15. The pilot sends nothing: `"writing": false` stays i
 zero provider mutations. Enabling and disabling writing was exercised only against the simulator
 (`bash scripts/test-track.sh`).
 
+Keep `"writing"` false until the open billing tickets in the tracker are resolved; do not enable it for the pilot.
+
 ## Known limits (read first)
 
 - On a real Mac the foreground tab is reported as `unmapped`: no documented way maps a shell's tty to a Ghostty tab
