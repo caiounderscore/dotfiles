@@ -942,6 +942,23 @@ test_activity_during_a_track_start_timer_is_never_billed_twice() {
   assert_eq 1 "$(count_req POST)" "one POST in all"
 }
 
+test_a_paused_timer_suspends_automatic_intervals_until_resume() {
+  reset_sim
+  sync_config true
+  run_in "$P/padoque" start
+  assert_eq 0 "$RC" "start"
+  run_in "$P/padoque" pause
+  assert_eq 0 "$RC" "pause"
+  sig 10:02:00 zsh command /dev/ttys053
+  sig 10:07:00 zsh command /dev/ttys053
+  no_interval || fail "a signal opened an interval while paused"
+  run_in "$P/padoque" resume
+  assert_eq 0 "$RC" "resume"
+  sync_at 12:00:00
+  assert_eq 0 "$RC" "sync"
+  assert_eq 2 "$(count_req POST)" "only the started and the resumed timer: nothing for the paused span"
+}
+
 test_no_automatic_put_or_delete_in_the_whole_suite() {
   [[ ! -s "$REQUEST_LOG.putdel" ]] || fail "automation sent a PUT or DELETE: $(<"$REQUEST_LOG.putdel")"
 }
@@ -983,6 +1000,7 @@ run_test "item 8 the detached sync inherits nothing; the base override needs tes
 run_test "item 10 a shared state directory and a symlinked lock are refused" test_item10_the_state_directory_must_be_private_and_the_lock_is_never_a_link
 run_test "crash before the POST, after the answer, and a kill mid-POST each leave one entry" test_crash_windows_each_leave_exactly_one_entry
 run_test "a timer started by track is never billed twice by automatic activity inside it" test_activity_during_a_track_start_timer_is_never_billed_twice
+run_test "a pause suspends automatic intervals until resume, so the paused span is never published" test_a_paused_timer_suspends_automatic_intervals_until_resume
 run_test "no automatic PUT or DELETE anywhere in the suite" test_no_automatic_put_or_delete_in_the_whole_suite
 
 printf '1..%s\n' "$TEST_NUMBER"

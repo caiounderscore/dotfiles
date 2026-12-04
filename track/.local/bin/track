@@ -548,7 +548,7 @@ def begin(cfg, prov, state, entry):
     if made:
         state["cli_timer"] = {"id": made["id"], "project_id": entry["project_id"]}
         state.pop("pending", None)
-        state.pop("manual_pause", None)
+        end_pause(state)
         save_state(state)
         print("started %s / %s" % (entry["client"], entry["project"]))
 
@@ -1221,6 +1221,13 @@ def block_manual(state, why):
         state["external"] = {"kind": "manual", "since": utc(provider_now()), "reason": why}
 
 
+def end_pause(state):
+    """A start or stop ends a pause: its record, and the block `track pause` set (never one a manual entry set)."""
+    if (state.get("external") or {}).get("reason") == "track pause":
+        state.pop("external")
+    return state.pop("manual_pause", None)
+
+
 def closed_items(state):
     return (state.get("activity") or {}).get("closed", [])
 
@@ -1782,7 +1789,7 @@ def cmd_stop(cfg, args):
     explicit_end(cfg, state, "stop")
     cur = current_timer(prov, state)
     if not cur:
-        if state.pop("manual_pause", None) is not None:
+        if end_pause(state) is not None:
             if writing(cfg):
                 save_state(state)
             print("cleared the recorded pause")
@@ -1794,7 +1801,7 @@ def cmd_stop(cfg, args):
     stop_owned(cfg, prov, cur)
     if writing(cfg):
         state.pop("cli_timer", None)
-        state.pop("manual_pause", None)
+        end_pause(state)
         save_state(state)
         print("stopped")
     return 0
@@ -1813,6 +1820,7 @@ def cmd_pause(cfg, args):
     if writing(cfg):
         state.pop("cli_timer", None)
         state["manual_pause"] = {"project_id": cur.get("project_id"), "paused_at": utc(provider_now())}
+        block_manual(state, "track pause")  # signals must not open intervals while paused; resume, start or stop lifts it
         save_state(state)
         print("paused; the elapsed period is kept in the stopped entry")
     return 0
