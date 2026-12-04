@@ -1524,6 +1524,9 @@ def sync_cycle(cfg, args):
     if hold:
         print("sync: %s" % hold)
         return 0
+    if args.auto and state.get("auto") is False:  # a sync spawned just before `track auto disable` must not publish
+        print("sync: automatic publishing is off; nothing is published")
+        return 0
     if manual_block(state):
         print("sync: manual intervention detected; nothing is published until track resume")
         return 0
