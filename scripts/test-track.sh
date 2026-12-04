@@ -959,6 +959,25 @@ test_a_paused_timer_suspends_automatic_intervals_until_resume() {
   assert_eq 2 "$(count_req POST)" "only the started and the resumed timer: nothing for the paused span"
 }
 
+test_a_review_confirmed_inside_a_published_entry_is_never_published_on_top_of_it() {
+  reset_sim
+  sync_config true
+  closed_state 22 2026-12-03T12:00:00Z 2026-12-03T12:08:00Z
+  sync_at 09:10:00
+  assert_eq 1 "$(count_req POST)" "A is published"
+  local at fg='{"status":"ok","tab":"/dev/ttys053"}'  # not `sig`: its checks reject a window inside a confirmed interval
+  for at in 09:03:00 09:05:00; do
+    TRACK_NOW_T="$(tstamp "$at")" TRACK_TAB_T=/dev/ttys053 TRACK_FOREGROUND_T="$fg" run_in "$P/bladecp" signal --source zsh --kind command
+  done
+  assert_eq '[["2026-12-03T12:03:00Z","2026-12-03T12:05:00Z","clock"]]' "$(uncertain_q)" "late signals make a window inside A"
+  local id
+  id=$(state_q '.activity.uncertain[0] | "w|\(.project_id)|\(.start)|\(.end)"' | tr -d '"' | tr -d '\n' | shasum -a 256 | cut -c1-16)
+  TRACK_NOW_T="$(tstamp 09:11:00)" run_in "$P/padoque" review "$id" --confirm "Platform Engineering"
+  assert_eq 0 "$RC" "review"
+  TRACK_NOW_T="$(tstamp 09:12:00)" run_in "$P/padoque" sync
+  assert_eq '[[22,"2026-12-03T12:00:00Z","2026-12-03T12:08:00Z",480]]' "$(track_entries)" "nothing is published on top of A"
+}
+
 test_no_automatic_put_or_delete_in_the_whole_suite() {
   [[ ! -s "$REQUEST_LOG.putdel" ]] || fail "automation sent a PUT or DELETE: $(<"$REQUEST_LOG.putdel")"
 }
@@ -1001,6 +1020,7 @@ run_test "item 10 a shared state directory and a symlinked lock are refused" tes
 run_test "crash before the POST, after the answer, and a kill mid-POST each leave one entry" test_crash_windows_each_leave_exactly_one_entry
 run_test "a timer started by track is never billed twice by automatic activity inside it" test_activity_during_a_track_start_timer_is_never_billed_twice
 run_test "a pause suspends automatic intervals until resume, so the paused span is never published" test_a_paused_timer_suspends_automatic_intervals_until_resume
+run_test "a review confirmed inside a published entry is never published on top of it" test_a_review_confirmed_inside_a_published_entry_is_never_published_on_top_of_it
 run_test "no automatic PUT or DELETE anywhere in the suite" test_no_automatic_put_or_delete_in_the_whole_suite
 
 printf '1..%s\n' "$TEST_NUMBER"

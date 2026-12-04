@@ -1342,9 +1342,9 @@ def reconcile_cycle(cfg, prov, ctx):
     ids, by_id = known_ids(state), {e["id"]: e for e in world if e.get("id") is not None}
     changes, blocked = [], False
 
-    def foreign(a, b):
+    def foreign(a, b, own=None):  # every entry but the audited item's own occupies time, track's published ones too
         return [(*span(e), e.get("created_with") != CREATED_WITH) for e in world
-                if e.get("id") not in ids and span(e)[0] < b and span(e)[1] > a]
+                if e.get("id") != own and span(e)[0] < b and span(e)[1] > a]
 
     if isinstance(cur, dict) and not cur.get("stop") and cur.get("id") not in ids and cur.get("created_with") != CREATED_WITH:
         changes.append(lambda st: block_manual(st, "a manual timer is running"))
@@ -1358,7 +1358,7 @@ def reconcile_cycle(cfg, prov, ctx):
             why = "deleted"
         elif span(entry) != (a, b) or entry.get("project_id") != s["project_id"]:
             why = "edited"
-        elif foreign(a, b):
+        elif foreign(a, b, s["sent"]):
             why = "overlap"
         else:
             continue
