@@ -18,13 +18,13 @@
   ],
   "keychain": {"service": "track-api-token", "account": "default"},
   "projects": [
-    {"root": "~/projects/padoque", "client": "Padoque", "project": "Data Consulting",
+    {"root": "~/projects/pradera", "client": "Pradera", "project": "Data Consulting",
      "client_id": 2000001, "project_id": 3000001, "tags": ["remote"]},
-    {"root": "~/projects/bladecp", "client": "BladeCP", "project": "Platform Engineering",
+    {"root": "~/projects/birchco", "client": "BirchCo", "project": "Platform Engineering",
      "client_id": 2000002, "project_id": 3000002, "tags": ["remote"]},
-    {"root": "~/projects/opsteam/superlogica", "client": "Opsteam", "project": "Superlogica",
+    {"root": "~/projects/oakteam/summerfield", "client": "Oakteam", "project": "Summerfield",
      "client_id": 2000003, "project_id": 3000003, "tags": ["remote"]},
-    {"root": "~/projects/opsteam", "client": "Opsteam", "client_id": 2000003,
+    {"root": "~/projects/oakteam", "client": "Oakteam", "client_id": 2000003,
      "explicit_project": true}
   ]
 }

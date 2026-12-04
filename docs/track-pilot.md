@@ -23,7 +23,7 @@ Keep `"writing"` false until the open billing tickets in the tracker are resolve
 1. Token in the Keychain, under the service and account named in the map (the CLI never prints it). Check it exists
    without showing it: `security find-generic-password -s track-api-token -a default >/dev/null && echo present`
 2. Private map `~/.config/track/config.json`, copied from `docs/track.config.example.json`, with the real client and
-   project IDs, the three roots (Padoque, BladeCP, Opsteam/Superlogica) and **without** `"writing": true`. Confirm:
+   project IDs, the three roots (Pradera, BirchCo, Oakteam/Summerfield) and **without** `"writing": true`. Confirm:
    `jq '.writing' ~/.config/track/config.json` prints `false` or `null`.
 3. `track setup` (preview of links by ID), then `track setup --hooks` (preview) and only after reading it
    `track setup --hooks --apply` (makes private `*.track-backup-<time>` copies of `~/.claude/settings.json` and
@@ -40,14 +40,14 @@ Run each in a real Ghostty tab inside the stated root. After every step run `tra
 
 | # | Do | Command | Observe |
 |---|----|---------|---------|
-| 1 | Two tabs, one in Padoque and one in BladeCP, then Opsteam/Superlogica | `cd ~/projects/padoque && ls` | `track status` shows the client, `foreground unmapped`, one candidate per action |
+| 1 | Two tabs, one in Pradera and one in BirchCo, then Oakteam/Summerfield | `cd ~/projects/pradera && ls` | `track status` shows the client, `foreground unmapped`, one candidate per action |
 | 2 | Alternate work between the tabs | a command in tab A, then B, then A | candidates grow; no interval opens while the foreground is `unmapped` |
 | 3 | Enter and leave a FocusBreaks focus session | start and finish a focus block in FocusBreaks | `track status` shows `focusbreaks: working` and then the phase change; candidates say `during focus hold` while paused |
 | 4 | Pause and resume with FocusBreaks | pause, wait, resume, run a command | `track review` lists a window only if the pause or a lost revision left one; resume alone adds no time |
 | 5 | Repeat 3 and 4 with FocusBreaks closed | quit FocusBreaks, run a command | `track status` shows `focusbreaks: unavailable (app closed)`; the tab keeps working |
 | 6 | Lose the network | turn Wi-Fi off, run `track status`, `track allowance` | `timer: unavailable`, allowance exits 2 with `CONSULTA INCOMPLETA`; the indicator and prompt do not slow down |
 | 7 | Sleep and wake | close the lid for more than 10 minutes, open, run a command | `track review` shows a window only if an interval was open; nothing is sent |
-| 8 | Padoque balance | `track allowance --client Padoque` once, then `track indicator` inside the Padoque root with an open interval | after the allowance run, `... \| <done> of <contracted> (cache <age>)` appears; before it, no figure |
+| 8 | Pradera balance | `track allowance --client Pradera` once, then `track indicator` inside the Pradera root with an open interval | after the allowance run, `... \| <done> of <contracted> (cache <age>)` appears; before it, no figure |
 | 9 | A repeated pending item | create one with step 2 (A to B to A), then run `track status` and `track review` again | exactly one macOS notice, `track: 1 item(s) to review (track review)` |
 | 10 | Zero mutations | `track status` after all steps | the request log of the pilot has only GETs; `mode: observation` |
 
