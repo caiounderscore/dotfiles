@@ -2239,7 +2239,7 @@ def cmd_indicator(cfg, args):
         elif iv:
             entry = next((e for e in cfg["projects"] if e.get("project_id") == iv["project_id"]), {})
             head = "%s %s %s %s %s" % ("local" if writing(cfg) else "observing", label(cfg, iv["project_id"]),
-                                      modality_of(cfg, entry)[0] or "-", short(int((t - at(iv["start"])).total_seconds())),
+                                      modality_of(cfg, entry)[0] or "-", short(max(0, int((min(t, last_proven(act) + timedelta(seconds=idle_limit(cfg))) - at(iv["start"])).total_seconds()))),
                                       "auto" if auto else "auto-off")
             cache = (state.get("allowance_cache") or {}).get(str(entry.get("client_id")))
             if cache and cache["month"] == t.astimezone(report_tz(cfg)).strftime("%Y-%m"):
