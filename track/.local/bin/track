@@ -1044,7 +1044,8 @@ def run_events(cfg, state, live=None, final=None):
     events = sorted(spooled + ([live] if live else []), key=lambda e: e["t"])
     changed = False
     for i, ev in enumerate(events):
-        changed |= evolve(cfg, state, at(ev["t"]), signal_action(ev, state.get("auto", True) is not False), focus=final is None and i == len(events) - 1)
+        changed |= evolve(cfg, state, at(ev["t"]), signal_action(ev, state.get("auto", True) is not False),
+                         focus=i == 0 or (final is None and i == len(events) - 1))  # a pause seen before the batch ends the interval first
     if final:
         changed |= evolve(cfg, state, final[0], final[1])
     if spooled:
