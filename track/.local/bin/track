@@ -567,6 +567,17 @@ def current_timer(prov, state):
     return cur
 
 
+def current_for_start(prov, state):
+    """current_timer for a command that is about to start a timer: an earlier start that may have been recorded but
+    shows no running timer (it could have been stopped elsewhere) is never answered with a second start."""
+    pending = state.get("pending")
+    cur = current_timer(prov, state)
+    if pending and not cur:
+        raise Fail("an earlier start was not confirmed and no running timer matches it; check Toggl, "
+                   "then run this command again")
+    return cur
+
+
 # --------------------------------------------------------------- activity
 # Local preview of the intervals that activity signals open, switch and close. Nothing here talks to the provider:
 # publishing closed intervals is a later step. State lives under state["activity"]; times are UTC strings.
@@ -1780,7 +1791,7 @@ def cmd_status(cfg, args):
 
 def cmd_start(cfg, args):
     entry, prov, state = target_entry(cfg, args), Provider(cfg), load_state()
-    cur = current_timer(prov, state)
+    cur = current_for_start(prov, state)
     if cur:
         if owned(state, cur) and cur.get("project_id") == entry["project_id"]:
             print("already running; nothing to do")
@@ -1835,7 +1846,7 @@ def cmd_pause(cfg, args):
 def cmd_resume(cfg, args):
     prov, state = Provider(cfg), load_state()
     pause = state.get("manual_pause")
-    cur = current_timer(prov, state)
+    cur = current_for_start(prov, state)
     if cur and not owned(state, cur):
         raise Fail("a timer is running; resume leaves it alone and keeps the pause and the manual block")
     cleared = manual_block(state)
