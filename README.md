@@ -375,7 +375,6 @@ reuse a sandbox cluster-admin kubeconfig for production.
 git diff --check
 bash -n bootstrap.sh scripts/setup-ai.sh scripts/setup-codex-kubernetes-mcp.sh
 zsh -n zsh/.aliases zsh/.task-workspace.zsh
-zsh scripts/test-ai-session.zsh
 jq empty claude/.claude/settings.json codex/.codex/hooks.json
 bash scripts/test-task-workspace.sh
 bash scripts/test-ai-config.sh
