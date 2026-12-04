@@ -1475,17 +1475,15 @@ def reconcile_cycle(cfg, prov, ctx):
         a, b = at(it["start"]), at(it["end"])
         body = new_entry(cfg, entry, start=utc(a), stop=utc(b), duration=int((b - a).total_seconds()))
         if live:
-            commit(lambda st: st.setdefault("ops", {}).__setitem__(iid, body))
+            # uncertain from the start: a kill between the send and its answer must never allow a second POST
+            commit(lambda st: st.setdefault("ops", {}).__setitem__(iid, {**body, "uncertain": True}))
         crash_point("before_post")
-
-        def unsure(st, iid=iid):
-            (st.get("ops") or {}).get(iid, {})["uncertain"] = True
 
         try:
             made = send(cfg, prov, "POST", entry_path(cfg), body)
         except Transient as err:
-            if live and not err.absent:  # no answer: the entry may exist, so only a lookup may settle it
-                commit(unsure)
+            if live and err.absent:  # provably not stored: the next attempt may send it again
+                commit(lambda st: (st.get("ops") or {}).get(iid, {}).pop("uncertain", None))
             raise
         except Refused as err:  # not written, so provably absent: review it and go on with the next interval
             commit(lambda st: to_review(st, find_closed(st, iid), it["start"], it["end"],
@@ -1496,7 +1494,6 @@ def reconcile_cycle(cfg, prov, ctx):
         if live:
             crash_point("after_response")
             if not isinstance(made, dict) or made.get("id") is None:
-                commit(unsure)
                 raise Transient("uncertain result; the entry is looked up before anything is sent again", "server")
             commit(lambda st: mark_sent(st, iid, made["id"]))
             print("sync: published %s-%s" % (local_time(cfg, body["start"]), local_time(cfg, body["stop"])))

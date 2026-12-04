@@ -945,6 +945,11 @@ test_crash_windows_each_leave_exactly_one_entry() {
     assert_eq 1 "$(state_q '.ops | length')" "$point: the operation record survives"
     sync_at 09:32:00
     assert_eq 0 "$RC" "$point: restart"
+    if [[ $point == before_post ]]; then  # the record is uncertain from before the POST, so it is reviewed, not re-sent
+      assert_eq 0 "$(count_req POST)" "$point: no POST in all"
+      assert_eq 1 "$(state_q '.activity.uncertain | length')" "$point: one item to review"
+      continue
+    fi
     assert_eq 1 "$(count_req POST)" "$point: one POST in all"
     assert_eq '[[22,"2026-12-03T12:00:00Z","2026-12-03T12:30:00Z",1800]]' "$(track_entries)" "$point: exactly one entry"
     assert_eq '{}' "$(state_q '.ops // {}')" "$point: the record is cleared"
