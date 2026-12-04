@@ -202,7 +202,7 @@ class H(BaseHTTPRequestHandler):
                                     created_with="mobile", tags=[], id=nxt[0])); nxt[0] += 1
             return
         if p == f"/workspaces/{WID}/time_entries" and method == "POST":
-            if st["failpost"]: st["failpost"] = False; return self.reply(500, "no")
+            if st["failpost"]: st["failpost"] = False; return self.reply(429, "no")  # a 5xx is not proof of absence
             e = dict(body, id=nxt[0]); nxt[0] += 1
             e["stop"] = body.get("stop"); entries.append(e)
             time.sleep(st["postlag"])
