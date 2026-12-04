@@ -1876,9 +1876,7 @@ def cmd_add(cfg, args):
     if stop > provider_now():
         raise Fail("stop is in the future")
     day = timedelta(days=1)
-    window = "?start_date=%s&end_date=%s" % (
-        urllib.parse.quote(utc(start - day)), urllib.parse.quote(utc(stop + day)))
-    for e in prov.call("GET", "/me/time_entries" + window) or []:
+    for e in prov.entries_window(start - day, stop + day):
         if (e.get("project_id") == entry["project_id"] and e.get("stop")
                 and parse_time(e["start"]) == start and parse_time(e["stop"]) == stop):
             print("entry already exists; nothing to do")
