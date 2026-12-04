@@ -1469,8 +1469,9 @@ def reconcile_cycle(cfg, prov, ctx):
         if entry is None:
             continue
         why = project_problem(cfg, prov, entry)
-        if why:  # the interval stays pending; the other projects' intervals go on
-            print("sync: %s; this interval stays pending" % why)
+        if why:  # review it once so the pending list drains; the other projects' intervals go on
+            commit(lambda st, why=why: to_review(st, find_closed(st, iid), it["start"], it["end"], why))
+            print("sync: %s; this interval goes to review" % why)
             continue
         a, b = at(it["start"]), at(it["end"])
         body = new_entry(cfg, entry, start=utc(a), stop=utc(b), duration=int((b - a).total_seconds()))
