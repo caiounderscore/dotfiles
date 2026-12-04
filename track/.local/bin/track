@@ -1271,6 +1271,7 @@ def manual_block(state):
 def block_manual(state, why):
     if not state.get("external"):  # an on-site visit already owns the time; the manual cause is in the windows
         state["external"] = {"kind": "manual", "since": utc(provider_now()), "reason": why}
+        end_block(state.setdefault("activity", {}), None, "manual", gap=True)  # the next signal opens a new interval
 
 
 def end_pause(state):
