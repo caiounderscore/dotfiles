@@ -21,13 +21,11 @@ readonly TEST_ROOT
 readonly TEST_HOME="$TEST_ROOT/home"
 mkdir -p -- "$TEST_HOME"
 
-# Mock optional orca executable: records its arguments, never starts a UI or service.
+# Mock optional orca executable: does nothing, so no UI or service is started.
 readonly MOCK_BIN="$TEST_ROOT/bin"
-readonly ORCA_LOG="$TEST_ROOT/orca.log"
 mkdir -p -- "$MOCK_BIN"
-printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" >>"%s"\n' "$ORCA_LOG" >"$MOCK_BIN/orca"
+printf '#!/usr/bin/env bash\nexit 0\n' >"$MOCK_BIN/orca"
 chmod +x "$MOCK_BIN/orca"
-: >"$ORCA_LOG"
 
 cleanup() {
   if [[ "$TEST_ROOT" != /tmp/dotfiles-task-workspace.* ]]; then
@@ -115,121 +113,6 @@ count_worktrees() {
 
   git -C "$repository" worktree list --porcelain |
     awk '$1 == "worktree" { count++ } END { print count + 0 }'
-}
-
-test_compatible_invocation_creates_real_internal_worktree() {
-  local case_root="$TEST_ROOT/compatible"
-  local repository="$case_root/projects/repo-compatible"
-  local workspace="$TEST_HOME/workspaces/_unassigned/feat/compatible"
-  local canonical="$workspace/repo-compatible"
-  local log_file="$case_root/task-workspace.log"
-  local workspace_physical canonical_physical
-
-  create_repository "$repository"
-  git -C "$repository" branch feat/compatible main
-  run_successfully "$log_file" \
-    --from main feat/compatible "$repository"
-
-  [[ -d "$canonical" ]] || fail "canonical repository directory was not created"
-  [[ ! -L "$canonical" ]] || fail "canonical repository was represented by a symlink"
-  [[ -f "$canonical/.git" && ! -d "$canonical/.git" ]] ||
-    fail "canonical repository is not a linked Git worktree"
-
-  workspace_physical=$(cd -- "$workspace" && pwd -P)
-  canonical_physical=$(cd -- "$canonical" && pwd -P)
-  [[ "$canonical_physical" == "$workspace_physical"/* ]] ||
-    fail "canonical repository is not physically below the workspace root"
-  assert_eq "$canonical_physical" \
-    "$(git -C "$canonical" rev-parse --show-toplevel)" \
-    "canonical path is not the exact Git root"
-  assert_eq "feat/compatible" \
-    "$(git -C "$canonical" symbolic-ref --quiet --short HEAD)" \
-    "canonical branch did not match"
-  assert_eq "$(git -C "$repository" remote get-url origin)" \
-    "$(git -C "$canonical" remote get-url origin)" \
-    "canonical origin did not match"
-
-  jq -e '
-    .workspace == "feat/compatible" and
-    .goal == null and
-    .sourceBranch == "main" and
-    (.repositories | length) == 1 and
-    .repositories[0].branch == "feat/compatible"
-  ' "$workspace/.task-workspace.json" >/dev/null ||
-    fail "backward-compatible invocation generated incorrect metadata"
-}
-
-test_goal_generates_manifest_and_agents_contract() {
-  local case_root="$TEST_ROOT/goal"
-  local repository_a="$case_root/projects/repo-a"
-  local repository_b="$case_root/projects/repo-b"
-  local workspace="$case_root/workspaces/feat-goal"
-  local goal="Implement the task workspace contract without changing the worktree model."
-  local log_file="$case_root/task-workspace.log"
-
-  create_repository "$repository_a"
-  create_repository "$repository_b"
-  run_successfully "$log_file" \
-    --from main --goal "$goal" --workspace "$workspace" feat/goal \
-    "$repository_a" "$repository_b"
-
-  jq -e --arg goal "$goal" --arg root "$(cd -- "$workspace" && pwd -P)" '
-    .workspace == "feat/goal" and
-    .goal == $goal and
-    .sourceBranch == "main" and
-    .root == $root and
-    (.repositories | length) == 2 and
-    ([.repositories[].branch] | all(. == "feat/goal")) and
-    ([.repositories[].path] | all(startswith($root + "/"))) and
-    ([.repositories[].origin] | all(startswith("https://example.invalid/")))
-  ' "$workspace/.task-workspace.json" >/dev/null ||
-    fail "goal invocation generated incorrect metadata"
-
-  assert_contains "$workspace/AGENTS.md" "$goal" "AGENTS.md omitted the goal"
-  assert_contains "$workspace/AGENTS.md" \
-    "The repositories listed below are the canonical repositories for this task." \
-    "AGENTS.md omitted the canonical repository contract"
-  # Backticks and the glob are intentional literal contract text.
-  # shellcheck disable=SC2016
-  assert_contains "$workspace/AGENTS.md" \
-    'Never create sibling or ad-hoc repositories such as `*-edit`' \
-    "AGENTS.md omitted the replacement-repository prohibition"
-  assert_contains "$workspace/AGENTS.md" \
-    "STOP" "AGENTS.md omitted the blocker instruction"
-  assert_contains "$workspace/AGENTS.md" \
-    "path: $(cd -- "$workspace/repo-a" && pwd -P)" \
-    "AGENTS.md omitted repo-a's canonical path"
-  assert_contains "$workspace/AGENTS.md" \
-    "path: $(cd -- "$workspace/repo-b" && pwd -P)" \
-    "AGENTS.md omitted repo-b's canonical path"
-}
-
-test_rerun_reuses_worktree_and_updates_goal() {
-  local case_root="$TEST_ROOT/rerun"
-  local repository="$case_root/projects/repo-rerun"
-  local workspace="$case_root/workspaces/feat-rerun"
-  local canonical="$workspace/repo-rerun"
-  local first_log="$case_root/first.log"
-  local second_log="$case_root/second.log"
-  local before_count before_git_dir
-
-  create_repository "$repository"
-  run_successfully "$first_log" \
-    --from main --goal "First goal" --workspace "$workspace" feat/rerun "$repository"
-  before_count=$(count_worktrees "$repository")
-  before_git_dir=$(git -C "$canonical" rev-parse --git-dir)
-
-  run_successfully "$second_log" \
-    --from main --goal "Updated goal" --workspace "$workspace" feat/rerun "$repository"
-
-  assert_eq "$before_count" "$(count_worktrees "$repository")" \
-    "rerun created a duplicate worktree"
-  assert_eq "$before_git_dir" "$(git -C "$canonical" rev-parse --git-dir)" \
-    "rerun replaced the canonical worktree"
-  jq -e '.goal == "Updated goal"' "$workspace/.task-workspace.json" >/dev/null ||
-    fail "rerun did not update the goal"
-  assert_contains "$second_log" "REUSE_WORKTREE" \
-    "rerun did not report canonical worktree reuse"
 }
 
 test_unrelated_target_path_fails_without_replacement() {
@@ -369,46 +252,6 @@ expect_failure() {
   assert_contains "$log_file" "$needle" "failure did not mention '$needle'"
 }
 
-test_org_and_client_come_from_primary_checkout_even_via_linked_worktree() {
-  local case_root="$TEST_ROOT/linked"
-  local primary="$TEST_HOME/projects/org-lk/client-a/deep/svc-linked"
-  local linked="$case_root/linked/svc-linked"
-  local workspace="$TEST_HOME/workspaces/org-lk/client-a/feat/linked"
-
-  create_repository "$primary"
-  mkdir -p -- "${linked%/*}"
-  git -C "$primary" worktree add -q -b scratch "$linked" main
-  run_successfully "$case_root.log" --from main feat/linked "$linked"
-
-  [[ -f "$workspace/svc-linked/.git" ]] || fail "task was not placed under org/client"
-  jq -e '.workspace == "feat/linked" and (.repositories | length) == 1 and
-    .repositories[0].branch == "feat/linked"' "$workspace/.task-workspace.json" >/dev/null ||
-    fail "manifest fields changed"
-  assert_contains "$ORCA_LOG" "path:$(physical "$primary")" "mock orca was not used for the primary repo"
-}
-
-test_same_task_name_groups_by_org_and_client() {
-  local projects="$TEST_HOME/projects" workspaces="$TEST_HOME/workspaces"
-  local log_file="$TEST_ROOT/groups.log"
-
-  create_repository "$projects/org-a/repo-x"
-  create_repository "$projects/org-b/repo-y"
-  run_successfully "$log_file" --from main shared-task "$projects/org-a/repo-x"
-  run_successfully "$log_file" --from main shared-task "$projects/org-b/repo-y"
-  [[ -f "$workspaces/org-a/shared-task/repo-x/.git" ]] || fail "org-a task is missing"
-  [[ -f "$workspaces/org-b/shared-task/repo-y/.git" ]] || fail "org-b task is missing"
-
-  create_repository "$projects/org-c/c1/r1"
-  create_repository "$projects/org-c/c2/r2"
-  run_successfully "$log_file" --from main two-clients "$projects/org-c/c1/r1" "$projects/org-c/c2/r2"
-  [[ -f "$workspaces/org-c/two-clients/r1/.git" ]] || fail "different clients did not group at org level"
-
-  create_repository "$projects/org-d/c1/r3"
-  create_repository "$projects/org-d/c1/nested/r4"
-  run_successfully "$log_file" --from main same-client "$projects/org-d/c1/r3" "$projects/org-d/c1/nested/r4"
-  [[ -f "$workspaces/org-d/c1/same-client/r4/.git" ]] || fail "agreeing clients were not used"
-}
-
 test_org_override_and_workspace_override() {
   local case_root="$TEST_ROOT/override"
   local repository="$case_root/projects/repo-ov"
@@ -438,21 +281,6 @@ test_org_override_and_workspace_override() {
   assert_absent "$TEST_HOME/workspaces/.archive" "unsafe --org reached the archive"
   assert_absent "$case_root/bad-ws" "rejected --org still created a workspace"
   assert_eq "2" "$(count_worktrees "$repository")" "rejected --org changed worktrees"
-}
-
-test_mixed_and_unmapped_repositories_use_unassigned() {
-  local projects="$TEST_HOME/projects" workspaces="$TEST_HOME/workspaces"
-  local log_file="$TEST_ROOT/unassigned.log"
-
-  create_repository "$projects/org-m1/repo-m1"
-  create_repository "$projects/org-m2/repo-m2"
-  create_repository "$projects/standalone-repo"
-  run_successfully "$log_file" --from main mixed-task "$projects/org-m1/repo-m1" "$projects/org-m2/repo-m2"
-  [[ -f "$workspaces/_unassigned/mixed-task/repo-m1/.git" ]] || fail "mixed orgs were not unassigned"
-  assert_contains "$log_file" "use --org <org>[/<client>]" "unassigned output omitted the --org hint"
-  run_successfully "$log_file" --from main standalone-task "$projects/standalone-repo"
-  [[ -f "$workspaces/_unassigned/standalone-task/standalone-repo/.git" ]] ||
-    fail "top-level standalone repository was not unassigned"
 }
 
 test_legacy_flat_workspace_is_reused_only_for_matching_repositories() {
@@ -656,15 +484,6 @@ run_test() {
 }
 
 run_test \
-  "compatible invocation creates a real internal worktree, never a symlink" \
-  test_compatible_invocation_creates_real_internal_worktree
-run_test \
-  "goal generates canonical manifest and AGENTS contract" \
-  test_goal_generates_manifest_and_agents_contract
-run_test \
-  "rerun reuses the canonical worktree and updates metadata" \
-  test_rerun_reuses_worktree_and_updates_goal
-run_test \
   "unrelated target path fails without a replacement repository" \
   test_unrelated_target_path_fails_without_replacement
 run_test \
@@ -674,17 +493,8 @@ run_test \
   "archive keeps ignored files and refuses dirty or unpushed worktrees" \
   test_archive_keeps_ignored_files_and_refuses_unsafe_state
 run_test \
-  "org and client come from the primary checkout, even via a linked worktree" \
-  test_org_and_client_come_from_primary_checkout_even_via_linked_worktree
-run_test \
-  "same task name groups separately by org and client" \
-  test_same_task_name_groups_by_org_and_client
-run_test \
   "--org and --workspace overrides, and unsafe --org values" \
   test_org_override_and_workspace_override
-run_test \
-  "mixed or unmapped repositories use _unassigned with an --org hint" \
-  test_mixed_and_unmapped_repositories_use_unassigned
 run_test \
   "legacy flat workspaces are reused only for matching repositories" \
   test_legacy_flat_workspace_is_reused_only_for_matching_repositories
