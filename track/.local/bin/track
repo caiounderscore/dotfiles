@@ -62,9 +62,10 @@ class Busy(Fail):
 
 class Transient(Fail):
     """A failure worth retrying: network, timeout, 5xx, 429. `cause` names it for status."""
-    def __init__(self, msg, cause="network"):
+    def __init__(self, msg, cause="network", absent=False):
         super().__init__(msg)
         self.cause = cause
+        self.absent = absent  # the provider answered with an error (or nothing was sent): the write was not stored
 
 
 class Quota(Fail):
@@ -388,7 +389,7 @@ class Provider:
         if self.deadline is not None:
             timeout = min(15, self.deadline - time.monotonic())
             if timeout <= 0:
-                raise Transient("the sync deadline passed", "network")
+                raise Transient("the sync deadline passed", "network", absent=True)
         try:
             with self.opener.open(req, timeout=timeout) as resp:
                 chunks = []
@@ -410,9 +411,9 @@ class Provider:
                 secs = (86400 if len(reset) > 9 else min(int(reset), 86400)) if reset.isascii() and reset.isdigit() else None
                 raise Quota("provider quota exhausted" + ("; resets in %ss" % secs if secs is not None else ""), secs)
             if err.code == 429:
-                raise Transient("provider rate limit reached; retry shortly", "rate-limit")
+                raise Transient("provider rate limit reached; retry shortly", "rate-limit", absent=True)
             if err.code >= 500:
-                raise Transient("provider error (HTTP %d)" % err.code, "server")
+                raise Transient("provider error (HTTP %d)" % err.code, "server", absent=True)
             raise Refused("provider error (HTTP %d)" % err.code, err.code)
         except (urllib.error.URLError, OSError, TimeoutError, http.client.HTTPException):
             raise Transient("provider unreachable", "network")
@@ -1400,6 +1401,11 @@ def reconcile_cycle(cfg, prov, ctx):
             found = next((e for e in world if e.get("id") not in ids and e.get("id") is not None
                           and e.get("project_id") == op["project_id"] and e.get("created_with", CREATED_WITH) == CREATED_WITH
                           and span(e) == want), None)
+        if not found and op and op.get("uncertain"):  # no answer was seen and the exact entry is gone: never POST again
+            changes.append(lambda st, it=it: to_review(st, find_closed(st, it["iid"]), it["start"], it["end"],
+                                                       "publish unconfirmed (no answer, entry not found); check Toggl"))
+            print("sync: an unanswered request left no matching entry; the interval goes to review, check Toggl")
+            continue
         if found:
             ids.add(found["id"])
             changes.append(lambda st, iid=iid, eid=found["id"]: mark_sent(st, iid, eid))
@@ -1430,8 +1436,16 @@ def reconcile_cycle(cfg, prov, ctx):
         if live:
             commit(lambda st: st.setdefault("ops", {}).__setitem__(iid, body))
         crash_point("before_post")
+
+        def unsure(st, iid=iid):
+            (st.get("ops") or {}).get(iid, {})["uncertain"] = True
+
         try:
             made = send(cfg, prov, "POST", entry_path(cfg), body)
+        except Transient as err:
+            if live and not err.absent:  # no answer: the entry may exist, so only a lookup may settle it
+                commit(unsure)
+            raise
         except Refused as err:  # not written, so provably absent: review it and go on with the next interval
             commit(lambda st: to_review(st, find_closed(st, iid), it["start"], it["end"],
                                         "rejected by the provider (HTTP %d)" % err.code))
@@ -1441,6 +1455,7 @@ def reconcile_cycle(cfg, prov, ctx):
         if live:
             crash_point("after_response")
             if not isinstance(made, dict) or made.get("id") is None:
+                commit(unsure)
                 raise Transient("uncertain result; the entry is looked up before anything is sent again", "server")
             commit(lambda st: mark_sent(st, iid, made["id"]))
             print("sync: published %s-%s" % (local_time(cfg, body["start"]), local_time(cfg, body["stop"])))

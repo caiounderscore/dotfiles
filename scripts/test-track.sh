@@ -760,6 +760,23 @@ test_a09_a_lost_response_never_duplicates_and_a_failed_post_is_resent() {
   assert_eq 1 "$(sim_entries | jq length)" "one entry"
 }
 
+test_a09_a_lost_response_whose_entry_moved_is_reviewed_not_resent() {
+  reset_sim
+  sync_config true
+  jq '.sync_attempts = 1' "$CONFIG_FILE" >"$CONFIG_FILE.new" && mv "$CONFIG_FILE.new" "$CONFIG_FILE"
+  closed_state 22 2026-12-03T12:00:00Z 2026-12-03T12:30:00Z
+  sim __drop  # the server records the entry, the answer is lost
+  sync_at 09:31:00
+  assert_eq 1 "$RC" "one attempt, no answer"
+  sim __edit '{"id":1,"start":"2026-12-03T10:00:00Z","stop":"2026-12-03T10:30:00Z"}'  # the user moves it
+  sync_at 09:33:00
+  assert_eq 1 "$(count_req POST)" "the unconfirmed publish is not sent again"
+  assert_eq 1 "$(sim_entries | jq length)" "still one entry"
+  assert_eq 1 "$(state_q '.activity.uncertain | length')" "one review item"
+  assert_eq '[["2026-12-03T12:00:00Z","2026-12-03T12:30:00Z","publish unconfirmed (no answer, entry not found); check Toggl"]]' \
+    "$(state_q '[.activity.uncertain[] | [.start, .end, .reason]]')" "the reason says the publish is unconfirmed"
+}
+
 # reads_first N: after the first N logged requests, the next one is a GET and every request before the first POST is a GET.
 reads_first() {
   jq -s -e --argjson n "$1" '.[$n:] | (map(.method) | index("POST")) as $p | $p != null and $p > 0 and (.[0:$p] | all(.method == "GET"))' \
@@ -1014,6 +1031,7 @@ run_test "review 11 zsh hooks call only the installed binary" test_review11_zsh_
 run_test "review 12 the installer validates both files first, keeps private backups and detects a changed file" test_review12_hook_installer_is_careful_with_files
 run_test "A09 a manual start between read and write is kept, the contested part is reviewed, the block lasts until resume" test_a09_manual_start_between_read_and_write_is_kept_and_blocks_until_resume
 run_test "A09 a lost POST response, a crash window and a refused POST each leave exactly one entry" test_a09_a_lost_response_never_duplicates_and_a_failed_post_is_resent
+run_test "A09 a lost response whose entry was moved is reviewed, not sent again" test_a09_a_lost_response_whose_entry_moved_is_reviewed_not_resent
 run_test "A10 a locked Keychain and a rejected credential suspend sending, keep the pending and read before writing on recovery" test_a10_keychain_and_credential_failures_suspend_sending_and_keep_the_pending
 run_test "item 3 a manual start or overlap blocks first; every free part is published after resume" test_item3_manual_detection_blocks_first_and_every_free_part_is_published_after_resume
 run_test "item 8 the detached sync inherits nothing; the base override needs test mode" test_item8_the_detached_sync_inherits_nothing_and_the_base_override_needs_test_mode
