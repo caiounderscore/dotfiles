@@ -1,0 +1,1072 @@
+#!/usr/bin/env bash
+# Integration tests for the `track` CLI. A stdlib HTTP server on loopback plays
+# Toggl and records every request; a fake `security` plays the Keychain. Git and
+# the filesystem are real, under one disposable root. Nothing here touches the
+# real Keychain, the real ~/.config, or api.track.toggl.com.
+# shellcheck disable=SC2030,SC2031,SC2012,SC2010,SC2016
+# (the concurrency test runs two commands in subshells with their own OUT and ERR)
+set -Eeuo pipefail
+export TRACK_TEST=1  # synthetic clock, tab, foreground and FocusBreaks directory are honored only in test mode
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+readonly SCRIPT_DIR
+SOURCE_REPO="$(cd -- "$SCRIPT_DIR/.." && pwd -P)"
+readonly SOURCE_REPO
+readonly TRACK_SOURCE="$SOURCE_REPO/track/.local/bin/track"
+
+for command_name in curl git jq python3; do
+  command -v "$command_name" >/dev/null 2>&1 || {
+    printf 'test-track: required command not found: %s\n' "$command_name" >&2
+    exit 1
+  }
+done
+
+# One run at a time: parallel runs of this suite have exhausted the machine's memory.
+RUN_LOCK="${TMPDIR:-/tmp}/dotfiles-track-run-$(id -u).lock"
+readonly RUN_LOCK
+if ! mkdir -- "$RUN_LOCK" 2>/dev/null; then
+  if kill -0 "$(cat -- "$RUN_LOCK/pid" 2>/dev/null)" 2>/dev/null; then
+    printf 'test-track: another run is in progress (pid %s); run one at a time\n' "$(cat -- "$RUN_LOCK/pid")" >&2
+    exit 1
+  fi
+  mkdir -p -- "$RUN_LOCK"  # a stale lock left by a killed run
+fi
+printf '%s\n' "$$" >"$RUN_LOCK/pid"
+
+TEST_ROOT=$(mktemp -d /tmp/dotfiles-track.XXXXXX)
+readonly TEST_ROOT
+TEST_ROOT_REAL=$(cd -- "$TEST_ROOT" && pwd -P)
+readonly TEST_ROOT_REAL
+readonly TEST_HOME="$TEST_ROOT_REAL/home"
+readonly STUBS="$TEST_ROOT_REAL/bin"
+readonly REQUEST_LOG="$TEST_ROOT_REAL/requests.jsonl"
+readonly SECURITY_LOG="$TEST_ROOT_REAL/security.log"
+readonly TOKEN_FILE="$TEST_ROOT_REAL/token"
+readonly TOKEN='tok_SECRET_9f3a7c21'
+readonly CONFIG_FILE="$TEST_HOME/.config/track/config.json"
+readonly STATE_FILE="$TEST_HOME/.agents/state/track/state.json"
+SERVER_PIDS=()
+
+mkdir -p -- "$TEST_HOME/.config/track" "$STUBS" "$TEST_HOME/projects"
+: >"$TEST_HOME/.track-test-sandbox"  # test mode refuses a HOME without this marker
+printf '%s\n' "$TOKEN" >"$TOKEN_FILE"
+: >"$SECURITY_LOG"
+
+cleanup() {
+  local pid
+  for pid in ${SERVER_PIDS[@]+"${SERVER_PIDS[@]}"}; do
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+  done
+  if [[ "$TEST_ROOT" != /tmp/dotfiles-track.* ]]; then
+    printf 'test-track: refusing unsafe cleanup path: %s\n' "$TEST_ROOT" >&2
+    return
+  fi
+  rm -r -- "$TEST_ROOT"
+  rm -f -- "$RUN_LOCK/pid" && rmdir -- "$RUN_LOCK" 2>/dev/null || true
+}
+trap cleanup EXIT
+
+TEST_NUMBER=0
+CURRENT_TEST=""
+
+fail() {
+  printf 'not ok %s - %s: %s\n' "$TEST_NUMBER" "$CURRENT_TEST" "$*" >&2
+  [[ -z "${OUT:-}" ]] || { printf '  | stdout: %s\n  | stderr: %s\n' "$(<"$OUT")" "$(<"$ERR")" >&2; }
+  exit 1
+}
+
+assert_eq() {
+  [[ "$2" == "$1" ]] || fail "$3 (expected '$1', got '$2')"
+}
+
+assert_in() {
+  local file="$1" needle="$2" description="$3"
+  grep -qF -- "$needle" "$file" || fail "$description (missing '$needle')"
+}
+
+assert_not_in() {
+  local file="$1" needle="$2" description="$3"
+  if grep -qF -- "$needle" "$file"; then fail "$description (found '$needle')"; fi
+}
+
+# ---------------------------------------------------------------- stubs
+
+# Fake Keychain: records its arguments, answers only the token lookup.
+cat >"$STUBS/security" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$FAKE_SECURITY_LOG"
+[[ ! -f "$FAKE_LOCK_FILE" ]] || exit 36  # a locked Keychain
+[[ "$1" == find-generic-password && -f "$FAKE_TOKEN_FILE" ]] || exit 44
+cat "$FAKE_TOKEN_FILE"
+EOF
+chmod +x "$STUBS/security"
+ln -s "$TRACK_SOURCE" "$STUBS/track"
+
+# Simulated Toggl v9: records every request, never logs the control endpoints.
+cat >"$TEST_ROOT_REAL/server.py" <<'EOF'
+import base64, json, os, time
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from urllib.parse import urlparse, parse_qs
+
+TOKEN, LOG, PORTFILE, WID = os.environ["SIM_TOKEN"], os.environ["SIM_LOG"], os.environ["SIM_PORT"], 1000
+CLIENTS = [dict(id=11, name="Opsteam", archived=False), dict(id=12, name="Padoque", archived=False),
+           dict(id=13, name="BladeCP", archived=False), dict(id=14, name="OtherCo", archived=False),
+           dict(id=15, name="OldCo", archived=True)]
+PROJECTS = [dict(id=21, name="Superlógica", client_id=11, active=True),
+            dict(id=22, name="Data Consulting", client_id=12, active=True),
+            dict(id=23, name="Platform Engineering", client_id=13, active=True),
+            dict(id=24, name="Superlógica", client_id=14, active=True),
+            dict(id=25, name="Fourth", client_id=12, active=True),
+            dict(id=26, name="Archived", client_id=11, active=False),
+            dict(id=27, name="Twin", client_id=12, active=True),
+            dict(id=28, name="Twin", client_id=12, active=True),
+            dict(id=29, name="Old", client_id=15, active=True)]
+FMT = "%Y-%m-%dT%H:%M:%SZ"
+entries, nxt = [], [1]
+st = {}
+
+def reset():
+    st.update(delay=0.0, drop=False, failpost=False, fail=None, inject=None, postlag=0.0)
+reset()
+
+def now():
+    return datetime.now(timezone.utc).strftime(FMT)
+
+def secs(a, b):
+    return int((datetime.strptime(a, FMT) - datetime.strptime(b, FMT)).total_seconds())
+
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def reply(self, code, body, headers=None, raw=None):
+        data = raw if raw is not None else json.dumps(body).encode()
+        self.send_response(code); self.send_header("Content-Type", "application/json")
+        for k, v in (headers or {}).items(): self.send_header(k, v)
+        self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
+    def body(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        return json.loads(self.rfile.read(n)) if n else None
+    def control(self, path, q, body):
+        if path == "/__reset": entries.clear(); nxt[0] = 1; reset()
+        elif path == "/__delay": st["delay"] = float(q["s"][0])
+        elif path == "/__drop": st["drop"] = True
+        elif path == "/__failpost": st["failpost"] = True
+        elif path == "/__postlag": st["postlag"] = float(q["s"][0])  # the entry is recorded, the answer comes late
+        elif path == "/__fail":  # every request fails: code 0 drops the connection; n limits how many; reset is the 402 header
+            st["fail"] = None if q["code"][0] == "off" else dict(code=int(q["code"][0]), n=int(q.get("n", ["-1"])[0]),
+                                                                 reset=q.get("reset", ["60"])[0],
+                                                                 methods=set(filter(None, q.get("methods", [""])[0].split(","))))
+        elif path == "/__inject": st["inject"] = body  # a manual running timer appears right after the next entries listing
+        elif path == "/__manual":
+            start = body.get("start") or now()
+            e = dict(workspace_id=WID, project_id=body["project_id"], start=start, stop=body.get("stop"),
+                     duration=secs(body["stop"], start) if body.get("stop") else -1, created_with="mobile", tags=[])
+            if not body.get("noid"): e["id"] = nxt[0]; nxt[0] += 1
+            entries.append(e)
+        elif path == "/__edit":  # a correction made at the provider
+            for e in entries:
+                if e["id"] == body["id"]: e.update(body)
+        elif path == "/__entries": return self.reply(200, entries)
+        self.reply(200, {})
+    def handle_any(self, method):
+        u = urlparse(self.path); q = parse_qs(u.query); body = self.body()
+        if u.path.startswith("/__"): return self.control(u.path, q, body)
+        with open(LOG, "a") as fh:
+            fh.write(json.dumps(dict(method=method, path=self.path, body=body, ts=time.time())) + "\n")
+        if method in ("PUT", "DELETE"):  # never truncated: the suite asserts automation never sends these
+            with open(LOG + ".putdel", "a") as fh: fh.write(method + " " + self.path + "\n")
+        f = st["fail"]
+        if f and f["n"] != 0 and (not f["methods"] or method in f["methods"]):
+            f["n"] -= 1
+            if f["code"] == 0: self.close_connection = True; return  # the connection drops with no answer
+            return self.reply(f["code"], "x", {"X-Toggl-Quota-Resets-In": f["reset"]})
+        want = "Basic " + base64.b64encode((TOKEN + ":api_token").encode()).decode()
+        if self.headers.get("Authorization") != want: return self.reply(403, "bad credential")
+        p = u.path.removeprefix("/api/v9")
+        if p == "/me/workspaces": return self.reply(200, [dict(id=WID, name="W")])
+        if p == f"/workspaces/{WID}/clients": return self.reply(200, CLIENTS)
+        if p == f"/workspaces/{WID}/projects": return self.reply(200, PROJECTS)
+        if p == "/me/time_entries/current":
+            time.sleep(st["delay"])
+            return self.reply(200, next((e for e in entries if e["stop"] is None), None))
+        if p == "/me" and method == "GET": return self.reply(200, dict(id=7, default_workspace_id=WID, beginning_of_week=1))
+        if p == "/me/time_entries" and method == "GET":
+            rows = entries
+            if "start_date" in q:  # selected by start, like the provider
+                rows = [e for e in rows if q["start_date"][0] <= e["start"] <= q["end_date"][0]]
+            self.reply(200, rows)
+            if st["inject"]:  # between this read and the caller's next write
+                i = st["inject"]; st["inject"] = None
+                entries.append(dict(workspace_id=WID, project_id=i["project_id"], start=i["start"], stop=None, duration=-1,
+                                    created_with="mobile", tags=[], id=nxt[0])); nxt[0] += 1
+            return
+        if p == f"/workspaces/{WID}/time_entries" and method == "POST":
+            if st["failpost"]: st["failpost"] = False; return self.reply(429, "no")  # a 5xx is not proof of absence
+            e = dict(body, id=nxt[0]); nxt[0] += 1
+            e["stop"] = body.get("stop"); entries.append(e)
+            time.sleep(st["postlag"])
+            if st["drop"]: st["drop"] = False; return  # recorded, but the response is lost
+            return self.reply(200, e)
+        if p.endswith("/stop") and method == "PATCH":
+            eid = int(p.split("/")[-2])
+            for e in entries:
+                if e["id"] == eid:
+                    e["stop"] = now(); e["duration"] = secs(e["stop"], e["start"]); return self.reply(200, e)
+        self.reply(404, "no")
+    def do_GET(self): self.handle_any("GET")
+    def do_POST(self): self.handle_any("POST")
+    def do_PATCH(self): self.handle_any("PATCH")
+    def do_PUT(self): self.handle_any("PUT")
+    def do_DELETE(self): self.handle_any("DELETE")
+
+srv = HTTPServer(("127.0.0.1", 0), H)
+open(PORTFILE, "w").write(str(srv.server_port))
+srv.serve_forever()
+EOF
+
+# start_sim LOG_FILE PORT_FILE: starts a simulator and leaves its URL in SIM_STARTED_URL.
+start_sim() {
+  SIM_TOKEN="$TOKEN" SIM_LOG="$1" SIM_PORT="$2" python3 "$TEST_ROOT_REAL/server.py" &
+  SERVER_PIDS+=("$!")
+  for _ in $(seq 100); do [[ -s "$2" ]] && break; sleep 0.1; done
+  [[ -s "$2" ]] || { printf 'test-track: simulator did not start\n' >&2; exit 1; }
+  SIM_STARTED_URL="http://127.0.0.1:$(<"$2")"
+}
+start_sim "$REQUEST_LOG" "$TEST_ROOT_REAL/port"
+SIM_URL="$SIM_STARTED_URL"
+readonly SIM_URL
+sim() { curl -fsS -X POST "$SIM_URL/$1" ${2:+-d "$2"} >/dev/null; }
+
+# ---------------------------------------------------------------- helpers
+
+OUT="$TEST_ROOT_REAL/out"
+ERR="$TEST_ROOT_REAL/err"
+RC=0
+
+# run_in DIR args...: runs `track` in DIR with the sandboxed HOME and PATH.
+run_in() {
+  local dir="$1"
+  shift
+  RC=0
+  # TRACK_NOW_T, TRACK_TAB_T and TRACK_FOREGROUND_T inject the clock, the tab and the platform's foreground metadata;
+  # FocusBreaks is read from a directory that does not exist unless a test points FOCUS_DIR at the real coordinator's.
+  (cd -- "$dir" && HOME="$TEST_HOME" PATH="$STUBS:$PATH" TRACK_API_BASE="${TRACK_API_BASE_OVERRIDE:-$SIM_URL/api/v9}" \
+    TRACK_TEST="${TRACK_TEST_T-$TRACK_TEST}" TRACK_SECURITY="$STUBS/security" TRACK_TTY="${TRACK_TTY_T:-}" \
+    TRACK_NOW="${TRACK_NOW_T:-}" TRACK_TAB="${TRACK_TAB_T:-}" TRACK_FOREGROUND="${TRACK_FOREGROUND_T:-}" \
+    TRACK_FOCUSBREAKS_DIR="${FOCUS_DIR:-$TEST_ROOT_REAL/no-focusbreaks}" \
+    TRACK_SPAWN_SYNC="${SPAWN_T:-0}" TRACK_CRASH_AT="${CRASH_AT_T:-}" FAKE_LOCK_FILE="$TEST_ROOT_REAL/keychain.locked" \
+    FAKE_SECURITY_LOG="$SECURITY_LOG" FAKE_TOKEN_FILE="$TOKEN_FILE" track "$@") >"$OUT" 2>"$ERR" || RC=$?
+}
+
+# write_config WRITING [EXTRA_PROJECT_JSON]
+write_config() {
+  local writing="$1" extra="${2:-}"
+  jq -n --argjson writing "$writing" --argjson extra "${extra:-null}" '
+    {writing: $writing, workspace_id: 1000, description: "Consultoria de infraestrutura",
+     keychain: {service: "svc-generic", account: "acct-generic"},
+     projects: ([
+      {root: "~/projects/padoque", client: "Padoque", project: "Data Consulting", client_id: 12, project_id: 22},
+      {root: "~/projects/bladecp", client: "BladeCP", project: "Platform Engineering", client_id: 13, project_id: 23},
+      {root: "~/projects/opsteam/superlogica", client: "Opsteam", project: "Superlógica", client_id: 11, project_id: 21, tags: ["remote"]},
+      {root: "~/projects/opsteam", client: "Opsteam", client_id: 11, explicit_project: true}
+     ] + (if $extra then [$extra] else [] end))}' >"$CONFIG_FILE"
+}
+
+create_repository() {
+  mkdir -p -- "$1"
+  git -C "$1" init -q -b main
+  git -C "$1" config user.name Test
+  git -C "$1" config user.email test@example.invalid
+  git -C "$1" commit -q --allow-empty -m initial
+}
+
+mutations() { jq -s '[.[] | select(.method != "GET")] | length' "$REQUEST_LOG"; }
+sim_entries() { curl -fsS "$SIM_URL/__entries"; }
+count_req() { jq -s --arg m "$1" '[.[] | select(.method == $m)] | length' "$REQUEST_LOG"; }
+write_state() { mkdir -p -- "$(dirname -- "$STATE_FILE")"; chmod 700 "$(dirname -- "$STATE_FILE")"; printf '%s\n' "$1" >"$STATE_FILE"; }
+reset_sim() { sim __reset; : >"$REQUEST_LOG"; rm -f "$STATE_FILE"; }
+
+# ---------------------------------------------------------------- fixtures
+
+readonly P="$TEST_HOME/projects"
+create_repository "$P/padoque"
+create_repository "$P/bladecp"
+create_repository "$P/opsteam/superlogica"
+create_repository "$P/opsteam/superlogica-old"
+create_repository "$P/opsteam/other"
+mkdir -p "$P/padoque/nested/deep" "$P/opsteam/superlogica/pkg"
+create_repository "$P/padoque/vendor/inner"
+ln -s "$P/bladecp" "$TEST_ROOT_REAL/link-to-bladecp"
+write_config false
+
+# ---------------------------------------------------------------- tests
+
+test_setup_validates_ids_and_preserves_hooks() {
+  mkdir -p "$TEST_HOME/.claude" "$TEST_HOME/.codex"
+  printf '{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"x"}]}]}}\n' >"$TEST_HOME/.claude/settings.json"
+  printf '{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"y"}]}]}}\n' >"$TEST_HOME/.codex/hooks.json"
+  local before
+  before=$(cat "$TEST_HOME/.claude/settings.json" "$TEST_HOME/.codex/hooks.json" | shasum)
+
+  run_in "$TEST_HOME" setup
+  assert_eq 0 "$RC" "first setup exit"
+  assert_in "$OUT" "Padoque / Data Consulting: client_id=12 project_id=22 -> active" "padoque link"
+  assert_in "$OUT" "BladeCP / Platform Engineering: client_id=13 project_id=23 -> active" "bladecp link"
+  assert_in "$OUT" "Opsteam / Superlógica: client_id=11 project_id=21 -> active" "homonym resolves to its own client by ID"
+  cp "$OUT" "$TEST_ROOT_REAL/setup1"
+  run_in "$TEST_HOME" setup
+  assert_eq 0 "$RC" "second setup exit"
+  cmp -s "$OUT" "$TEST_ROOT_REAL/setup1" || fail "second setup preview differs"
+  assert_eq "$before" "$(cat "$TEST_HOME/.claude/settings.json" "$TEST_HOME/.codex/hooks.json" | shasum)" "hooks files byte-identical"
+  assert_eq 1 "$(grep -c '"Stop"' "$TEST_HOME/.claude/settings.json")" "no duplicated hook"
+}
+
+status_in() { run_in "$1" status; assert_eq 0 "$RC" "status exit"; }
+
+test_roots_nested_symlink() {
+  status_in "$P/padoque"; assert_in "$OUT" "client: Padoque" "padoque root"
+  status_in "$P/bladecp"; assert_in "$OUT" "client: BladeCP" "bladecp root"
+  status_in "$P/opsteam/superlogica/pkg"
+  assert_in "$OUT" "client: Opsteam" "superlogica client"
+  assert_in "$OUT" "project: Superlógica" "superlogica project"
+  status_in "$P/padoque/nested/deep"; assert_in "$OUT" "project: Data Consulting" "nested directory"
+  status_in "$P/padoque/vendor/inner"; assert_in "$OUT" "project: Data Consulting" "nested repository"
+  status_in "$TEST_ROOT_REAL/link-to-bladecp"; assert_in "$OUT" "client: BladeCP" "symlink resolved physically"
+  status_in "$P/opsteam/other"; assert_in "$OUT" "unmapped" "generic Opsteam root needs explicit project"
+  assert_not_in "$OUT" "client:" "no client for the generic root"
+}
+
+test_observation_performs_zero_mutations() {
+  reset_sim
+  write_config false
+  local cmd
+  for cmd in "start" "stop" "pause" "resume" "switch" "add --start 2026-12-03T10:00:00-03:00 --stop 2026-12-03T10:30:00-03:00"; do
+    # shellcheck disable=SC2086
+    run_in "$P/padoque" $cmd
+    [[ $RC -eq 0 || "$cmd" == resume ]] || fail "$cmd exited $RC"
+  done
+  assert_eq 0 "$(mutations)" "no provider mutation in observation"
+  run_in "$P/padoque" start
+  assert_in "$OUT" "observation: would send POST /workspaces/1000/time_entries" "prints the request"
+  assert_in "$OUT" "Consultoria de infraestrutura" "generic description"
+  status_in "$P/padoque"; assert_in "$OUT" "mode: observation" "observation is the default"
+}
+
+test_failures_are_reported_and_token_never_leaks() {
+  write_config true
+  reset_sim
+  # Token absent from stdout, stderr, state, and the process arguments while a request is in flight.
+  sim "__delay?s=1.5"
+  run_in "$P/padoque" start &
+  local pid_wait=$!
+  sleep 0.5
+  # shellcheck disable=SC2009
+  ps -ww -eo args | grep -F "$TOKEN" | grep -v grep && fail "token visible in process arguments"
+  wait "$pid_wait" || true
+  sim "__delay?s=0"
+  run_in "$P/padoque" status
+  run_in "$P/padoque" start
+  [[ -f "$STATE_FILE" ]] || fail "state file missing after start"
+  local f
+  for f in "$OUT" "$ERR" "$STATE_FILE" "$SECURITY_LOG"; do assert_not_in "$f" "$TOKEN" "token leaked into $f"; done
+  assert_in "$SECURITY_LOG" "find-generic-password -s svc-generic -a acct-generic -w" "keychain entry uses the generic description"
+
+  rm "$TOKEN_FILE"
+  run_in "$P/padoque" status
+  assert_in "$OUT" "timer: unavailable (credential unavailable)" "credential unavailable"
+  printf '%s\n' "$TOKEN" >"$TOKEN_FILE"
+
+  TRACK_API_BASE_OVERRIDE="http://127.0.0.1:1/api/v9" run_in "$P/padoque" status
+  assert_in "$OUT" "timer: unavailable (provider unreachable)" "provider unreachable"
+  TRACK_API_BASE_OVERRIDE="https://example.com/api/v9" run_in "$P/padoque" start
+  assert_eq 1 "$RC" "non-loopback override refused for start path"
+  assert_in "$ERR" "only a loopback host" "non-loopback override refused"
+  assert_not_in "$ERR" "example.com" "refusal does not echo the URL"
+}
+
+test_state_is_never_guessed_and_is_written_privately() {
+  reset_sim
+  write_config true
+  write_state '{broken'
+  run_in "$P/padoque" start
+  assert_eq 1 "$RC" "corrupt state"
+  assert_in "$ERR" "state.json" "message names the file"
+  assert_eq 0 "$(count_req POST)" "nothing mutated with a corrupt state"
+  assert_eq '{broken' "$(<"$STATE_FILE")" "corrupt state left untouched"
+  rm -f -- "$STATE_FILE"
+  run_in "$P/padoque" start; assert_eq 0 "$RC" "start with no state"
+  assert_eq 600 "$(python3 -c 'import os, sys; print(format(os.stat(sys.argv[1]).st_mode & 0o777, "o"))' "$STATE_FILE")" "state mode"
+  assert_eq "lock state.json" "$(ls -A "$(dirname -- "$STATE_FILE")" | tr '\n' ' ' | sed 's/ $//')" "no temp files left behind"
+}
+
+# ---------------------------------------------------------------- reports
+
+readonly MARK_COMMAND="SYNTH_COMMAND_52ab31"
+readonly HOOK_FILE="$SOURCE_REPO/zsh/.track-hooks.zsh"
+
+# tstamp TIME: a bare HH:MM:SS is 2026-12-03 in Sao Paulo (-03:00); a full ISO time passes through.
+tstamp() { case "$1" in *T*) printf '%s' "$1" ;; *) printf '2026-12-03T%s-03:00' "$1" ;; esac; }
+# sig TIME SOURCE KIND TAB: sends one signal; the tab is the foreground one unless FG_JSON says otherwise.
+# SIG_DIR picks the working directory, SIG_STDIN a hook payload file.
+sig() {
+  local fg="${FG_JSON:-$(jq -nc --arg t "$4" '{status: "ok", tab: $t}')}"
+  TRACK_NOW_T="$(tstamp "$1")" TRACK_TAB_T="$4" TRACK_FOREGROUND_T="$fg" \
+    run_in "${SIG_DIR:-$P/padoque}" signal --source "$2" --kind "$3" <"${SIG_STDIN:-/dev/null}"
+  [[ $RC -ne 0 ]] || check_invariants
+}
+status_at() {
+  TRACK_NOW_T="$(tstamp "$1")" run_in "${SIG_DIR:-$P/padoque}" status
+  [[ $RC -ne 0 ]] || check_invariants
+}
+state_q() { jq -cS "$1" "$STATE_FILE"; }
+request_count() { wc -l <"$REQUEST_LOG" | tr -d ' '; }
+no_interval() { [[ "$(jq -c '.activity.interval // null' "$STATE_FILE" 2>/dev/null || echo null)" == null ]]; }
+
+test_zsh_hooks_never_forward_the_command_line_and_never_block() {
+  local home="$TEST_ROOT_REAL/hooks-home" log="$TEST_ROOT_REAL/hook.log" started elapsed
+  mkdir -p "$home/.local/bin"
+  cat >"$home/.local/bin/track" <<'EOF'
+#!/usr/bin/env bash
+printf 'argv:%s\n' "$*" >>"$HOOK_LOG"
+sleep "${HOOK_STUB_SLEEP:-0}"
+EOF
+  chmod +x "$home/.local/bin/track"
+  : >"$log"
+  started=$(date +%s)
+  HOME="$home" HOOK_LOG="$log" HOOK_STUB_SLEEP=3 zsh -f -i -c \
+    "source '$HOOK_FILE'; _track_preexec '$MARK_COMMAND --secret-flag'" >"$OUT" 2>"$ERR" </dev/null || fail "hook shell failed"
+  elapsed=$(($(date +%s) - started))
+  [[ $elapsed -le 2 ]] || fail "the hook delayed the prompt for ${elapsed}s"
+  for _ in $(seq 50); do grep -q 'kind command' "$log" && grep -q 'kind exit' "$log" && break; sleep 0.1; done
+  assert_in "$log" "argv:signal --source zsh --kind command" "preexec signals a command"
+  assert_in "$log" "argv:signal --source zsh --kind exit" "leaving the shell signals an exit"
+  assert_not_in "$log" "$MARK_COMMAND" "the command line is never forwarded"
+  assert_not_in "$log" "secret-flag" "no part of the command line is forwarded"
+  assert_not_in "$OUT" "$MARK_COMMAND" "nothing on stdout"
+  # A missing binary costs nothing: no functions, no hooks, exit 0.
+  env -i HOME="$TEST_HOME" PATH=/usr/bin:/bin zsh -f -i -c "source '$HOOK_FILE'; print -r -- \${+functions[_track_preexec]}" \
+    >"$OUT" 2>"$ERR" </dev/null || fail "sourcing without track failed"
+  assert_eq 0 "$(<"$OUT")" "no hook is installed without the binary"
+  assert_in "$SOURCE_REPO/zsh/.zshrc" ".track-hooks.zsh" "the zsh config sources the hooks file"
+}
+
+# ---------------------------------------------------------------- hook installation
+
+test_setup_hooks_previews_then_merges_idempotently() {
+  local cl="$TEST_HOME/.claude/settings.json" cx="$TEST_HOME/.codex/hooks.json" before_cl before_cx requests entry
+  reset_sim
+  mkdir -p "$TEST_HOME/.claude" "$TEST_HOME/.codex"
+  rm -f "$TEST_HOME"/.claude/settings.json.track-backup-* "$TEST_HOME"/.codex/hooks.json.track-backup-*
+  printf '{\n  "model": "m",\n  "hooks": {\n    "Stop": [{"hooks": [{"type": "command", "command": "keep-stop"}]}],\n    "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "keep-mine"}]}]\n  },\n  "theme": "dark"\n}\n' >"$cl"
+  printf '{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"keep-start"}]}]}}\n' >"$cx"
+  before_cl=$(shasum <"$cl")
+  before_cx=$(shasum <"$cx")
+  cp "$cl" "$TEST_ROOT_REAL/cl.orig"
+  requests=$(request_count)
+
+  run_in "$TEST_HOME" setup --hooks
+  assert_eq 0 "$RC" "preview exit"
+  assert_in "$OUT" "would add" "the preview says what it would add"
+  assert_in "$OUT" "UserPromptSubmit" "the preview names the event"
+  assert_eq "$before_cl" "$(shasum <"$cl")" "preview leaves settings.json alone"
+  assert_eq "$before_cx" "$(shasum <"$cx")" "preview leaves hooks.json alone"
+  assert_eq "$requests" "$(request_count)" "setup --hooks never calls the provider"
+
+  TRACK_NOW_T="2026-12-03T10:00:00-03:00" run_in "$TEST_HOME" setup --hooks --apply
+  assert_eq 0 "$RC" "apply exit"
+  assert_eq '["model","hooks","theme"]' "$(jq -c 'keys_unsorted' "$cl")" "key order is kept"
+  assert_eq '["Stop","UserPromptSubmit"]' "$(jq -c '.hooks | keys_unsorted' "$cl")" "event order is kept"
+  assert_eq '"keep-mine"' "$(jq -c '.hooks.UserPromptSubmit[0].hooks[0].command' "$cl")" "existing hook entries stay first"
+  assert_eq '"keep-stop"' "$(jq -c '.hooks.Stop[0].hooks[0].command' "$cl")" "unrelated events are untouched"
+  assert_eq '"keep-start"' "$(jq -c '.hooks.SessionStart[0].hooks[0].command' "$cx")" "codex entries are kept"
+  entry='"$HOME/.local/bin/track" signal --source claude --kind prompt >/dev/null 2>&1 || true'
+  assert_eq "$(jq -nc --arg c "$entry" '$c')" "$(jq -c '.hooks.UserPromptSubmit[1].hooks[0].command' "$cl")" "claude command is silent and never fails the prompt"
+  assert_eq '"command"' "$(jq -c '.hooks.UserPromptSubmit[1].hooks[0].type' "$cl")" "type"
+  assert_eq "$(jq -nc --arg c "${entry/claude/codex}" '$c')" "$(jq -c '.hooks.UserPromptSubmit[0].hooks[0].command' "$cx")" "codex command"
+  assert_eq 1 "$(ls "$TEST_HOME"/.claude/settings.json.track-backup-* | wc -l | tr -d ' ')" "one backup next to settings.json"
+  cmp -s "$cl".track-backup-* "$TEST_ROOT_REAL/cl.orig" || fail "the backup differs from the original"
+  assert_eq 1 "$(ls "$TEST_HOME"/.codex/hooks.json.track-backup-* | wc -l | tr -d ' ')" "one backup next to hooks.json"
+  assert_eq "" "$(ls -A "$TEST_HOME/.claude" | grep -v -e '^settings.json' -e '^skills$' || true)" "no temporary file is left behind"
+
+  local after_cl after_cx
+  after_cl=$(shasum <"$cl")
+  after_cx=$(shasum <"$cx")
+  TRACK_NOW_T="2026-12-03T10:05:00-03:00" run_in "$TEST_HOME" setup --hooks --apply
+  assert_eq 0 "$RC" "second apply exit"
+  assert_in "$OUT" "already present" "second apply reports nothing to do"
+  assert_eq "$after_cl" "$(shasum <"$cl")" "second apply changes nothing"
+  assert_eq "$after_cx" "$(shasum <"$cx")" "second apply changes nothing (codex)"
+  assert_eq 1 "$(ls "$TEST_HOME"/.claude/settings.json.track-backup-* | wc -l | tr -d ' ')" "and writes no new backup"
+
+  printf '{broken' >"$cl"
+  run_in "$TEST_HOME" setup --hooks --apply
+  assert_eq 1 "$RC" "invalid JSON is refused"
+  assert_eq '{broken' "$(<"$cl")" "the broken file is left as it was"
+}
+
+test_hooks_installer_refuses_a_folded_directory() {
+  reset_sim
+  local cl="$TEST_HOME/.claude/settings.json" cx="$TEST_HOME/.codex/hooks.json" repo="$TEST_ROOT_REAL/folded-claude" before_cl before_cx
+  mkdir -p "$repo" "$TEST_HOME/.codex"
+  printf '{"hooks":{}}\n' >"$repo/settings.json"
+  printf '{"hooks":{}}\n' >"$cx"
+  mkdir -p "$TEST_HOME/.claude"
+  mv "$TEST_HOME/.claude" "$TEST_ROOT_REAL/claude.real"
+  ln -s "$repo" "$TEST_HOME/.claude"
+  before_cl=$(shasum <"$repo/settings.json")
+  before_cx=$(shasum <"$cx")
+  run_in "$TEST_HOME" setup --hooks --apply
+  rm -f "$TEST_HOME/.claude"
+  mv "$TEST_ROOT_REAL/claude.real" "$TEST_HOME/.claude"
+  assert_eq 1 "$RC" "a symlinked .claude directory is refused"
+  assert_in "$ERR" "$TEST_HOME/.claude" "the message names the folded directory"
+  assert_eq "$before_cl" "$(shasum <"$repo/settings.json")" "the file behind the link is unchanged"
+  assert_eq "$before_cx" "$(shasum <"$cx")" "the other file is unchanged too"
+  assert_eq "" "$(ls -A "$repo" | grep -v '^settings.json$' || true)" "no backup or temporary file is written behind the link"
+}
+
+# ---------------------------------------------------------------- review fixes (ticket 03)
+
+# Confirmed time never overlaps other confirmed time or an uncertain window, never has end <= start, and never
+# sums to more than the wall-clock span. A zero-length open interval (one action) and a zero-length window are points.
+check_invariants() {
+  # The simulated provider never holds two overlapping entries created by track (a running one reaches into the future).
+  curl -fsS "$SIM_URL/__entries" | python3 -I -c '
+import json, sys
+from datetime import datetime, timezone
+def t(x): return datetime.fromisoformat(x.replace("Z", "+00:00")) if x else datetime.max.replace(tzinfo=timezone.utc)
+own = [(t(e["start"]), t(e.get("stop")), e["id"]) for e in json.load(sys.stdin) if e.get("created_with") == "dotfiles-track"]
+for i, a in enumerate(own):
+    for b in own[i + 1:]:
+        assert not (a[0] < b[1] and b[0] < a[1]), ("two overlapping entries made by track", a, b)
+' || fail "the provider holds two overlapping entries made by track"
+  [[ -f "$STATE_FILE" ]] || return 0
+  python3 -I - "$STATE_FILE" <<'PY' || fail "activity invariants broken"
+import json, sys
+from datetime import datetime
+def t(x): return datetime.fromisoformat(x.replace("Z", "+00:00"))
+act = json.load(open(sys.argv[1])).get("activity") or {}
+conf = [(t(c["start"]), t(c["end"]), "closed") for c in act.get("closed", [])]
+if act.get("interval"):
+    conf.append((t(act["interval"]["start"]), t(act["interval"]["last"]), "open"))
+unc = [(t(u["start"]), t(u["end"])) for u in act.get("uncertain", [])]
+def over(a, b): return a[0] < b[1] and b[0] < a[1]
+for a in conf:
+    assert a[1] > a[0] or a[2] == "open", ("end <= start", a)
+for i, a in enumerate(conf):
+    for b in conf[i + 1:]:
+        assert not over(a, b), ("confirmed overlap", a, b)
+    for w in unc:
+        assert w[1] >= w[0], ("negative window", w)
+        assert w[1] == w[0] or not over(a, w), ("confirmed inside an uncertain window", a, w)
+if conf:
+    span = max(c[1] for c in conf) - min(c[0] for c in conf)
+    assert sum(((c[1] - c[0]) for c in conf), type(span)()) <= span, "sum exceeds the span"
+PY
+}
+
+test_review9_overrides_need_test_mode_and_the_provider_clock_is_real() {
+  reset_sim
+  write_config true
+  local tab=/dev/ttys041 year
+  year=$(date -u +%Y)
+  # No test mode: the clock, the tab and the foreground override are ignored; the default Mac path confirms nothing.
+  TRACK_TEST_T="" TRACK_NOW_T="2020-01-01T00:00:00Z" TRACK_TAB_T="$tab" TRACK_TTY_T="$tab" \
+    TRACK_FOREGROUND_T="$(jq -nc --arg t "$tab" '{status: "ok", tab: $t}')" run_in "$P/padoque" signal --source zsh --kind command
+  assert_eq 0 "$RC" "signal exit"
+  no_interval || fail "an override confirmed work outside test mode"
+  assert_eq '["foreground unmapped"]' "$(state_q '[.activity.candidates[].reason]')" "the real-Mac default: every action is a candidate"
+  assert_eq false "$(state_q '.activity.candidates[0].at | startswith("2020")')" "the clock override is ignored"
+  assert_eq null "$(state_q '.activity.closed // null')" "zero confirmed time"
+  TRACK_TEST_T="" run_in "$P/padoque" status
+  assert_in "$OUT" "origin uncertain" "status explains the limitation on a real Mac"
+
+  # The provider-facing paths never use a forged clock.
+  reset_sim
+  cat >"$TEST_ROOT_REAL/clock.py" <<'PY'
+import importlib.machinery, importlib.util, os, sys
+os.environ.update(TRACK_TEST="1", TRACK_NOW="2020-01-01T00:00:00Z")
+loader = importlib.machinery.SourceFileLoader("track_cli", sys.argv[1])
+mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("track_cli", loader))
+loader.exec_module(mod)
+os.environ.pop("TRACK_API_BASE", None)
+print(mod.provider_now().year, end=" ")
+os.environ["TRACK_API_BASE"] = "http://127.0.0.1:1/api/v9"
+print(mod.provider_now().year, end=" ")
+del os.environ["TRACK_TEST"]  # no test mode: no loopback base, no synthetic clock
+print(mod.provider_now().year, mod.now().year)
+PY
+  assert_eq "$year 2020 $year $year" "$(python3 -B -I "$TEST_ROOT_REAL/clock.py" "$TRACK_SOURCE")" "even in test mode only a loopback provider sees the synthetic clock"
+}
+
+test_review11_zsh_hooks_call_only_the_installed_binary() {
+  local home="$TEST_ROOT_REAL/hookhome" onpath="$TEST_ROOT_REAL/pathbin"
+  mkdir -p "$onpath"
+  printf '#!/usr/bin/env bash\nexit 0\n' >"$onpath/track"
+  chmod +x "$onpath/track"
+  mkdir -p "$home"
+  HOME="$home" PATH="$onpath:/usr/bin:/bin" zsh -f -i -c "source '$HOOK_FILE'; print -r -- \${+functions[_track_preexec]}" \
+    >"$OUT" 2>"$ERR" </dev/null || fail "sourcing failed"
+  assert_eq 0 "$(<"$OUT")" "a track on PATH is not enough: only \$HOME/.local/bin/track counts"
+  assert_not_in "$HOOK_FILE" "command track" "no PATH lookup in the hooks file"
+}
+
+test_review12_hook_installer_is_careful_with_files() {
+  reset_sim
+  local cl="$TEST_HOME/.claude/settings.json" cx="$TEST_HOME/.codex/hooks.json" victim="$TEST_ROOT_REAL/victim" before
+  mkdir -p "$TEST_HOME/.claude" "$TEST_HOME/.codex"
+  rm -f "$TEST_HOME"/.claude/settings.json.track-backup-* "$TEST_HOME"/.codex/hooks.json.track-backup-*
+  printf '{"hooks":{}}\n' >"$cl"
+  printf '{broken' >"$cx"
+  before=$(shasum <"$cl")
+  run_in "$TEST_HOME" setup --hooks --apply
+  assert_eq 1 "$RC" "a bad Codex file stops the run"
+  assert_eq "$before" "$(shasum <"$cl")" "and leaves the Claude file untouched"
+  assert_eq 0 "$(ls "$TEST_HOME"/.claude/settings.json.track-backup-* 2>/dev/null | wc -l | tr -d ' ')" "with no backup either"
+
+  printf '{"hooks":{}}\n' >"$cx"
+  printf 'precious\n' >"$victim"
+  ln -s "$victim" "$TEST_HOME/.claude/settings.json.track-backup-20261203T130000Z"
+  TRACK_NOW_T="2026-12-03T10:00:00-03:00" run_in "$TEST_HOME" setup --hooks --apply
+  assert_eq 1 "$RC" "a planted backup link is refused"
+  assert_eq precious "$(<"$victim")" "nothing was written through it"
+  assert_eq "$before" "$(shasum <"$cl")" "the file is unchanged"
+  rm -f "$TEST_HOME/.claude/settings.json.track-backup-20261203T130000Z"
+
+  TRACK_NOW_T="2026-12-03T10:00:00-03:00" run_in "$TEST_HOME" setup --hooks --apply
+  assert_eq 0 "$RC" "apply"
+  assert_eq 600 "$(python3 -c 'import os, sys; print(format(os.stat(sys.argv[1]).st_mode & 0o777, "o"))' "$cl".track-backup-*)" "the backup is private"
+
+  cat >"$TEST_ROOT_REAL/race.py" <<'PY'
+import importlib.machinery, importlib.util, json, os, sys, tempfile
+loader = importlib.machinery.SourceFileLoader("track_cli", sys.argv[1])
+mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("track_cli", loader))
+loader.exec_module(mod)
+path = os.path.join(os.path.realpath(tempfile.mkdtemp()), "hooks.json")  # the installer refuses a symlinked directory (macOS /var)
+open(path, "w").write('{"hooks":{}}\n')
+plan = mod.plan_hooks(path, "claude")
+open(path, "w").write('{"hooks":{},"changed":"meanwhile"}\n')
+try:
+    mod.write_hooks(plan)
+except mod.Fail:
+    print("refused", json.load(open(path)).get("changed"))
+PY
+  assert_eq "refused meanwhile" "$(python3 -B -I "$TEST_ROOT_REAL/race.py" "$TRACK_SOURCE")" "a file that changed during the edit is not replaced"
+  assert_in "$TRACK_SOURCE" "re-serialized" "the docstring says the file is re-serialized"
+}
+
+# ---------------------------------------------------------------- conciliation (ticket 04)
+
+# sync_config WRITING: the map, with the retry limit fixed at three attempts spaced 0.4 s apart.
+sync_config() {
+  write_config "$1"
+  jq '.sync_attempts = 3 | .sync_spacing_seconds = 0.4 | .sync_cooldown_seconds = 300' "$CONFIG_FILE" >"$CONFIG_FILE.new" \
+    && mv "$CONFIG_FILE.new" "$CONFIG_FILE"
+}
+# closed_state PID START END...: a state whose local activity holds closed intervals (UTC), as signals would leave it.
+closed_state() {
+  local items="" pid
+  while [[ $# -ge 3 ]]; do
+    pid="$1"
+    items+="{\"project_id\":$pid,\"start\":\"$2\",\"end\":\"$3\",\"reason\":\"pause\"},"
+    shift 3
+  done
+  write_state "{\"activity\":{\"closed\":[${items%,}]}}"
+}
+sync_at() {
+  TRACK_NOW_T="$(tstamp "$1")" run_in "$P/padoque" sync "${@:2}"
+  [[ $RC -ne 0 ]] || check_invariants
+}
+manual_entries() { sim_entries | jq -c '[.[] | select(.created_with == "mobile")]'; }
+track_entries() { sim_entries | jq -c '[.[] | select(.created_with == "dotfiles-track") | [.project_id, .start, .stop, .duration]]'; }
+wait_sync_idle() {
+  for _ in $(seq 100); do
+    python3 -I -c 'import fcntl, os, sys
+try:
+    fd = os.open(sys.argv[1], os.O_RDWR)
+except OSError:
+    sys.exit(0)
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except OSError:
+    sys.exit(1)' "$(dirname -- "$STATE_FILE")/sync.lock" && return 0
+    sleep 0.2
+  done
+  fail "a background sync never finished"
+}
+
+test_a09_manual_start_between_read_and_write_is_kept_and_blocks_until_resume() {
+  reset_sim
+  sync_config true
+  closed_state 22 2026-12-03T12:00:00Z 2026-12-03T12:30:00Z
+  sim __inject '{"project_id":22,"start":"2026-12-03T12:20:00Z"}'  # a manual timer on the same project, started on the phone
+  sync_at 09:31:00
+  assert_eq 0 "$RC" "sync exit"
+  assert_eq '[[22,"2026-12-03T12:00:00Z","2026-12-03T12:30:00Z",1800]]' "$(track_entries)" "nothing was visible at read time: published as proven"
+  local manual
+  manual=$(manual_entries)
+  assert_eq '[{"workspace_id":1000,"project_id":22,"start":"2026-12-03T12:20:00Z","stop":null,"duration":-1,"created_with":"mobile","tags":[],"id":1}]' \
+    "$manual" "the manual timer is intact, byte for byte"
+  sync_at 09:32:00  # the next cycle's read is the audit
+  assert_eq '[["2026-12-03T12:00:00Z","2026-12-03T12:30:00Z","overlap"]]' "$(state_q '[.activity.uncertain[] | [.start, .end, .reason]]')" \
+    "the contested interval is in review with its real bounds"
+  assert_eq '[]' "$(state_q '.activity.closed')" "and out of the confirmed total"
+  assert_eq '"manual"' "$(state_q .external.kind)" "a manual start sets the block"
+  assert_eq "$manual" "$(manual_entries)" "the manual timer is intact"
+  assert_eq '[[22,"2026-12-03T12:00:00Z","2026-12-03T12:30:00Z",1800]]' "$(track_entries)" "our entry is never modified"
+
+  # Restart and repeat the event: nothing is published, automation stays suspended.
+  local requests
+  requests=$(request_count)
+  sig 09:40:00 zsh command /dev/ttys053
+  no_interval || fail "a signal opened an interval during the manual block"
+  sync_at 09:41:00
+  assert_in "$OUT" "manual intervention detected" "sync says why it does nothing"
+  assert_eq "$requests" "$(request_count)" "a blocked sync makes zero provider calls"
+  status_at 09:42:00
+  assert_in "$OUT" "external: manual" "the block survives the restart"
+  assert_eq "$manual" "$(manual_entries)" "the manual timer is still intact"
+
+  run_in "$P/padoque" resume
+  assert_eq 1 "$RC" "resume refuses while the manual timer still runs"
+  assert_eq '"manual"' "$(state_q .external.kind)" "the block stays"
+  sim __edit '{"id":1,"stop":"2026-12-03T12:50:00Z","duration":1800}'
+  run_in "$P/padoque" resume
+  assert_eq 0 "$RC" "resume after the manual timer ended"
+  assert_eq null "$(state_q '.external // null')" "track resume lifts the block"
+  sig 10:00:00 zsh command /dev/ttys053
+  no_interval && fail "automation resumed after track resume"
+  assert_eq 1 "$(count_req POST)" "one POST"
+}
+
+test_a09_a_lost_response_never_duplicates_and_a_failed_post_is_resent() {
+  reset_sim
+  sync_config true
+  closed_state 22 2026-12-03T12:00:00Z 2026-12-03T12:30:00Z
+  sim __drop  # the server records the entry, the answer is lost
+  sync_at 09:31:00
+  assert_eq 0 "$RC" "the retry inside the cycle settles it"
+  assert_in "$OUT" "not sent again" "the unanswered request is recognised"
+  assert_eq 1 "$(count_req POST)" "one POST"
+  assert_eq 1 "$(sim_entries | jq length)" "one entry"
+  assert_eq '{}' "$(state_q '.ops // {}')" "the operation record is cleared on a confirmed outcome"
+
+  # The same with a crash window: the cycle gives up after one attempt, a later process settles it.
+  reset_sim
+  sync_config true
+  jq '.sync_attempts = 1' "$CONFIG_FILE" >"$CONFIG_FILE.new" && mv "$CONFIG_FILE.new" "$CONFIG_FILE"
+  closed_state 22 2026-12-03T12:00:00Z 2026-12-03T12:30:00Z
+  sim __drop
+  sync_at 09:31:00
+  assert_eq 1 "$RC" "one attempt, no answer"
+  assert_eq 1 "$(state_q '.ops | length')" "the operation record waits for a confirmed outcome"
+  assert_eq 1 "$(sim_entries | jq length)" "the entry exists at the provider"
+  status_at 09:32:00
+  assert_in "$OUT" "sync: pending 1" "status keeps the pending count"
+  sync_at 09:33:00
+  assert_eq 0 "$RC" "the next process settles it"
+  assert_eq 1 "$(count_req POST)" "no second POST"
+  assert_eq 1 "$(sim_entries | jq length)" "still one entry"
+  assert_eq '{}' "$(state_q '.ops // {}')" "cleared"
+
+  # A POST the server refused (so provably absent) is sent again, once.
+  reset_sim
+  sync_config true
+  closed_state 22 2026-12-03T12:00:00Z 2026-12-03T12:30:00Z
+  sim __failpost
+  sync_at 09:31:00
+  assert_eq 0 "$RC" "the second attempt succeeds"
+  assert_eq 2 "$(count_req POST)" "the refused POST and its resend"
+  assert_eq 1 "$(sim_entries | jq length)" "one entry"
+}
+
+test_a09_a_lost_response_whose_entry_moved_is_reviewed_not_resent() {
+  reset_sim
+  sync_config true
+  jq '.sync_attempts = 1' "$CONFIG_FILE" >"$CONFIG_FILE.new" && mv "$CONFIG_FILE.new" "$CONFIG_FILE"
+  closed_state 22 2026-12-03T12:00:00Z 2026-12-03T12:30:00Z
+  sim __drop  # the server records the entry, the answer is lost
+  sync_at 09:31:00
+  assert_eq 1 "$RC" "one attempt, no answer"
+  sim __edit '{"id":1,"start":"2026-12-03T10:00:00Z","stop":"2026-12-03T10:30:00Z"}'  # the user moves it
+  sync_at 09:33:00
+  assert_eq 1 "$(count_req POST)" "the unconfirmed publish is not sent again"
+  assert_eq 1 "$(sim_entries | jq length)" "still one entry"
+  assert_eq 1 "$(state_q '.activity.uncertain | length')" "one review item"
+  assert_eq '[["2026-12-03T12:00:00Z","2026-12-03T12:30:00Z","publish unconfirmed (no answer, entry not found); check Toggl"]]' \
+    "$(state_q '[.activity.uncertain[] | [.start, .end, .reason]]')" "the reason says the publish is unconfirmed"
+}
+
+# reads_first N: after the first N logged requests, the next one is a GET and every request before the first POST is a GET.
+reads_first() {
+  jq -s -e --argjson n "$1" '.[$n:] | (map(.method) | index("POST")) as $p | $p != null and $p > 0 and (.[0:$p] | all(.method == "GET"))' \
+    "$REQUEST_LOG" >/dev/null || fail "a mutation was sent before a reading of the provider"
+}
+
+test_a10_keychain_and_credential_failures_suspend_sending_and_keep_the_pending() {
+  reset_sim
+  sync_config true
+  closed_state 22 2026-12-03T12:00:00Z 2026-12-03T12:30:00Z
+  : >"$TEST_ROOT_REAL/keychain.locked"
+  sync_at 09:31:00
+  assert_eq 1 "$RC" "a locked Keychain fails the cycle"
+  assert_eq 0 "$(request_count)" "no request without a credential"
+  status_at 09:32:00
+  assert_in "$OUT" "keychain locked or credential missing" "status names the cause"
+  assert_in "$OUT" "sync: pending 1" "and keeps the pending count"
+  rm -f "$TEST_ROOT_REAL/keychain.locked"
+  sync_at 09:40:00
+  assert_eq 0 "$RC" "access returned"
+  reads_first 0
+  assert_eq 1 "$(count_req POST)" "published after recovery"
+
+  reset_sim
+  closed_state 22 2026-12-03T12:00:00Z 2026-12-03T12:30:00Z
+  sim "__fail?code=401"
+  sync_at 09:31:00
+  assert_eq 1 "$RC" "a rejected credential fails the cycle"
+  assert_eq 1 "$(request_count)" "one request, no retry of a rejected credential"
+  assert_in "$OUT" "credential rejected" "a discreet message"
+  assert_not_in "$OUT" "$TOKEN" "no secret in the message"
+  status_at 09:32:00
+  assert_in "$OUT" "credential rejected; sending suspended" "status names the cause"
+  assert_in "$OUT" "sync: pending 1" "the pending count stays"
+  local before
+  before=$(request_count)
+  sync_at 09:33:00 --auto
+  assert_eq "$before" "$(request_count)" "automatic publishing sends nothing while the credential is rejected"
+  sim "__fail?code=off"
+  sync_at 09:34:00
+  assert_eq 0 "$RC" "a manual sync tries again"
+  reads_first "$before"
+  assert_eq 1 "$(count_req POST)" "published once"
+  status_at 09:35:00
+  assert_not_in "$OUT" "credential rejected" "the cause is cleared on success"
+}
+
+# ---------------------------------------------------------------- review fixes (ticket 04)
+
+uncertain_q() { state_q '[.activity.uncertain[] | [.start, .end, .reason]]'; }
+
+# geometry NAME MANUAL_START MANUAL_STOP ENTRIES WINDOWS
+geometry() {
+  reset_sim
+  sync_config true
+  closed_state 22 2026-12-03T12:00:00Z 2026-12-03T12:30:00Z
+  sim __manual "{\"project_id\":22,\"start\":\"$2\",\"stop\":\"$3\"}"
+  sync_at 09:31:00
+  assert_eq 0 "$(count_req POST)" "$1: nothing is published in the cycle that detects the manual entry"
+  assert_eq '"manual"' "$(state_q .external.kind)" "$1: the block is set first"
+  assert_eq "$5" "$(uncertain_q)" "$1: only the contested overlap is in review"
+  run_in "$P/padoque" resume
+  assert_eq 0 "$RC" "$1: resume"
+  sync_at 09:40:00
+  assert_eq "$4" "$(track_entries)" "$1: every free part is published as its own entry"
+  assert_eq '{}' "$(state_q '.ops // {}')" "$1: each operation record is cleared"
+  assert_eq "$5" "$(uncertain_q)" "$1: the review is unchanged"
+  assert_eq null "$(state_q '.external // null')" "$1: no new block"
+}
+
+test_item3_manual_detection_blocks_first_and_every_free_part_is_published_after_resume() {
+  reset_sim
+  sync_config true
+  closed_state 22 2026-12-03T12:00:00Z 2026-12-03T12:10:00Z 22 2026-12-03T12:20:00Z 2026-12-03T12:30:00Z
+  sim __manual '{"project_id":23,"start":"2026-12-03T13:00:00Z"}'  # a manual timer that overlaps neither interval
+  sync_at 09:31:00
+  assert_eq 0 "$(count_req POST)" "a running manual timer: nothing else is published in that cycle"
+  assert_eq '"manual"' "$(state_q .external.kind)" "the block is set"
+  assert_eq 2 "$(state_q '.activity.closed | length')" "both intervals stay for later"
+
+  geometry inside 2026-12-03T12:10:00Z 2026-12-03T12:12:00Z \
+    '[[22,"2026-12-03T12:00:00Z","2026-12-03T12:10:00Z",600],[22,"2026-12-03T12:12:00Z","2026-12-03T12:30:00Z",1080]]' \
+    '[["2026-12-03T12:10:00Z","2026-12-03T12:12:00Z","manual"]]'
+  geometry start 2026-12-03T11:50:00Z 2026-12-03T12:10:00Z '[[22,"2026-12-03T12:10:00Z","2026-12-03T12:30:00Z",1200]]' \
+    '[["2026-12-03T12:00:00Z","2026-12-03T12:10:00Z","manual"]]'
+  geometry end 2026-12-03T12:20:00Z 2026-12-03T12:40:00Z '[[22,"2026-12-03T12:00:00Z","2026-12-03T12:20:00Z",1200]]' \
+    '[["2026-12-03T12:20:00Z","2026-12-03T12:30:00Z","manual"]]'
+  geometry cover 2026-12-03T11:00:00Z 2026-12-03T13:00:00Z '[]' '[["2026-12-03T12:00:00Z","2026-12-03T12:30:00Z","manual"]]'
+}
+
+test_item8_the_detached_sync_inherits_nothing_and_the_base_override_needs_test_mode() {
+  cat >"$TEST_ROOT_REAL/spawn.py" <<'PY'
+import importlib.machinery, importlib.util, json, os, sys
+for k in [k for k in os.environ if k.startswith(("TRACK_", "FAKE_"))]: del os.environ[k]
+os.environ.update(PWD="/secret/repo-name", OLDPWD="/secret/other-repo", TRACK_API_BASE="http://127.0.0.1:9/api/v9",
+                  GITHUB_TOKEN="zzz", TRACK_NOW="2020-01-01T00:00:00Z", HOME="/home/x", PATH="/stubs:/usr/bin", FAKE_X="1")
+os.environ.pop("TRACK_TEST", None)
+loader = importlib.machinery.SourceFileLoader("track_cli", sys.argv[1])
+mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("track_cli", loader))
+loader.exec_module(mod)
+cwd, env = mod.spawn_params()
+out = {"cwd": cwd, "keys": sorted(env), "stubs": "/stubs" in env["PATH"], "base": mod.base_url()}
+os.environ["TRACK_TEST"] = "1"
+cwd2, env2 = mod.spawn_params()
+out.update(test_keys=sorted(env2), test_base=mod.base_url())
+print(json.dumps(out, sort_keys=True))
+PY
+  assert_eq '{"base": "https://api.track.toggl.com/api/v9", "cwd": "/", "keys": ["HOME", "PATH"], "stubs": false, "test_base": "http://127.0.0.1:9/api/v9", "test_keys": ["FAKE_X", "HOME", "PATH", "TRACK_API_BASE", "TRACK_NOW", "TRACK_TEST"]}' \
+    "$(python3 -B -I "$TEST_ROOT_REAL/spawn.py" "$TRACK_SOURCE")" "a minimal environment and a neutral directory; the override is test-only"
+  # Behaviour: outside test mode a loopback override reaches nobody (a dead proxy stands in for the real host).
+  reset_sim
+  write_config true
+  https_proxy=http://127.0.0.1:1 HTTPS_PROXY=http://127.0.0.1:1 TRACK_TEST_T="" run_in "$P/padoque" status
+  assert_eq 0 "$(request_count)" "no request reaches the recorder without test mode"
+}
+
+test_item10_the_state_directory_must_be_private_and_the_lock_is_never_a_link() {
+  reset_sim
+  sync_config true
+  closed_state 22 2026-12-03T12:00:00Z 2026-12-03T12:30:00Z
+  local dir
+  dir="$(dirname -- "$STATE_FILE")"
+  chmod 755 "$dir"
+  sync_at 09:31:00
+  chmod 700 "$dir"
+  assert_eq 1 "$RC" "a state directory open to others is refused"
+  assert_in "$ERR" "state directory" "with a message"
+  assert_eq 0 "$(request_count)" "before any request"
+  rm -f "$dir/sync.lock"
+  ln -s "$TEST_ROOT_REAL/elsewhere" "$dir/sync.lock"
+  sync_at 09:31:00
+  rm -f "$dir/sync.lock"
+  assert_eq 1 "$RC" "a symlinked lock is refused"
+  [[ ! -e "$TEST_ROOT_REAL/elsewhere" ]] || fail "the link was followed"
+}
+
+test_crash_windows_each_leave_exactly_one_entry() {
+  local point
+  for point in before_post after_response; do
+    reset_sim
+    sync_config true
+    closed_state 22 2026-12-03T12:00:00Z 2026-12-03T12:30:00Z
+    CRASH_AT_T=$point sync_at 09:31:00
+    assert_eq 137 "$RC" "$point: the process died"
+    assert_eq 1 "$(state_q '.ops | length')" "$point: the operation record survives"
+    sync_at 09:32:00
+    assert_eq 0 "$RC" "$point: restart"
+    if [[ $point == before_post ]]; then  # the record is uncertain from before the POST, so it is reviewed, not re-sent
+      assert_eq 0 "$(count_req POST)" "$point: no POST in all"
+      assert_eq 1 "$(state_q '.activity.uncertain | length')" "$point: one item to review"
+      continue
+    fi
+    assert_eq 1 "$(count_req POST)" "$point: one POST in all"
+    assert_eq '[[22,"2026-12-03T12:00:00Z","2026-12-03T12:30:00Z",1800]]' "$(track_entries)" "$point: exactly one entry"
+    assert_eq '{}' "$(state_q '.ops // {}')" "$point: the record is cleared"
+  done
+  # Killed between the POST and its answer.
+  reset_sim
+  sync_config true
+  closed_state 22 2026-12-03T12:00:00Z 2026-12-03T12:30:00Z
+  sim "__postlag?s=3"
+  sync_at 09:31:00 &
+  local runner=$!
+  for _ in $(seq 100); do [[ "$(count_req POST)" -ge 1 ]] && break; sleep 0.1; done  # the simulator is busy with its lag: read the log
+  sleep 0.3
+  pkill -9 -f "$STUBS/track sync" || true
+  wait "$runner" 2>/dev/null || true
+  sim "__postlag?s=0"
+  assert_eq 1 "$(state_q '.ops | length')" "mid: the operation record survives"
+  sync_at 09:32:00
+  assert_eq 0 "$RC" "mid: restart"
+  assert_eq 1 "$(count_req POST)" "mid: one POST in all"
+  assert_eq 1 "$(sim_entries | jq length)" "mid: exactly one entry"
+}
+
+test_activity_during_a_track_start_timer_is_never_billed_twice() {
+  reset_sim
+  sync_config true
+  TRACK_NOW_T="$(tstamp 09:00:00)" run_in "$P/padoque" start
+  assert_eq 0 "$RC" "start"
+  local at
+  for at in 09:05:00 09:10:00 09:15:00 09:20:00 09:25:00 09:30:00; do sig "$at" zsh command /dev/ttys053; done
+  sync_at 10:00:00
+  assert_eq 0 "$RC" "sync"
+  assert_eq 1 "$(sim_entries | jq length)" "only the timer: the automatic interval inside it is not published"
+  assert_eq 1 "$(count_req POST)" "one POST in all"
+}
+
+test_a_paused_timer_suspends_automatic_intervals_until_resume() {
+  reset_sim
+  sync_config true
+  run_in "$P/padoque" start
+  assert_eq 0 "$RC" "start"
+  run_in "$P/padoque" pause
+  assert_eq 0 "$RC" "pause"
+  sig 10:02:00 zsh command /dev/ttys053
+  sig 10:07:00 zsh command /dev/ttys053
+  no_interval || fail "a signal opened an interval while paused"
+  run_in "$P/padoque" resume
+  assert_eq 0 "$RC" "resume"
+  sync_at 12:00:00
+  assert_eq 0 "$RC" "sync"
+  assert_eq 2 "$(count_req POST)" "only the started and the resumed timer: nothing for the paused span"
+}
+
+test_a_review_confirmed_inside_a_published_entry_is_never_published_on_top_of_it() {
+  reset_sim
+  sync_config true
+  closed_state 22 2026-12-03T12:00:00Z 2026-12-03T12:08:00Z
+  sync_at 09:10:00
+  assert_eq 1 "$(count_req POST)" "A is published"
+  local at fg='{"status":"ok","tab":"/dev/ttys053"}'  # not `sig`: its checks reject a window inside a confirmed interval
+  for at in 09:03:00 09:05:00; do
+    TRACK_NOW_T="$(tstamp "$at")" TRACK_TAB_T=/dev/ttys053 TRACK_FOREGROUND_T="$fg" run_in "$P/bladecp" signal --source zsh --kind command
+  done
+  assert_eq '[["2026-12-03T12:03:00Z","2026-12-03T12:05:00Z","clock"]]' "$(uncertain_q)" "late signals make a window inside A"
+  local id
+  id=$(state_q '.activity.uncertain[0] | "w|\(.project_id)|\(.start)|\(.end)"' | tr -d '"' | tr -d '\n' | shasum -a 256 | cut -c1-16)
+  TRACK_NOW_T="$(tstamp 09:11:00)" run_in "$P/padoque" review "$id" --confirm "Platform Engineering"
+  assert_eq 0 "$RC" "review"
+  TRACK_NOW_T="$(tstamp 09:12:00)" run_in "$P/padoque" sync
+  assert_eq '[[22,"2026-12-03T12:00:00Z","2026-12-03T12:08:00Z",480]]' "$(track_entries)" "nothing is published on top of A"
+}
+
+test_no_automatic_put_or_delete_in_the_whole_suite() {
+  [[ ! -s "$REQUEST_LOG.putdel" ]] || fail "automation sent a PUT or DELETE: $(<"$REQUEST_LOG.putdel")"
+}
+
+run_test() {
+  CURRENT_TEST="$1"
+  TEST_NUMBER=$((TEST_NUMBER + 1))
+  [[ -z "${TEST_ONLY:-}" || "$2" == "$TEST_ONLY" ]] || return 0  # TEST_ONLY=test_function runs a single test
+  SKIP_REASON=""
+  "$2"
+  wait_sync_idle  # a detached sync must not outlive its test and race the next reset
+  if [[ -n "$SKIP_REASON" ]]; then
+    printf 'ok %s - %s # SKIP %s\n' "$TEST_NUMBER" "$CURRENT_TEST" "$SKIP_REASON"
+  else
+    printf 'ok %s - %s\n' "$TEST_NUMBER" "$CURRENT_TEST"
+  fi
+}
+
+# ---------------------------------------------------------------- allowance
+
+readonly NOTIFY_LOG="$TEST_ROOT_REAL/notify.log"
+export TRACK_NOTIFY_LOG="$NOTIFY_LOG"  # honored only in test mode: the notification is recorded, never shown
+
+run_test "A01 setup previews three links by ID and preserves hooks across two runs" test_setup_validates_ids_and_preserves_hooks
+run_test "A02 roots, nested repository, symlink and generic root" test_roots_nested_symlink
+run_test "observation mode records zero provider mutations" test_observation_performs_zero_mutations
+run_test "failures are reported; the token stays out of output, state and arguments" test_failures_are_reported_and_token_never_leaks
+run_test "fix 7 corrupt state fails closed and state is written privately" test_state_is_never_guessed_and_is_written_privately
+run_test "A04 zsh hooks forward no command line, never block and cost nothing without the binary" test_zsh_hooks_never_forward_the_command_line_and_never_block
+run_test "setup --hooks previews, then merges only track's entries idempotently with a backup" test_setup_hooks_previews_then_merges_idempotently
+run_test "review 9 overrides need test mode; the provider clock is real; the real-Mac default confirms nothing" test_review9_overrides_need_test_mode_and_the_provider_clock_is_real
+run_test "review 11 zsh hooks call only the installed binary" test_review11_zsh_hooks_call_only_the_installed_binary
+run_test "review 12 the installer validates both files first, keeps private backups and detects a changed file" test_review12_hook_installer_is_careful_with_files
+run_test "setup --hooks refuses a Stow-folded client directory and changes nothing" test_hooks_installer_refuses_a_folded_directory
+run_test "A09 a manual start between read and write is kept, the contested part is reviewed, the block lasts until resume" test_a09_manual_start_between_read_and_write_is_kept_and_blocks_until_resume
+run_test "A09 a lost POST response, a crash window and a refused POST each leave exactly one entry" test_a09_a_lost_response_never_duplicates_and_a_failed_post_is_resent
+run_test "A09 a lost response whose entry was moved is reviewed, not sent again" test_a09_a_lost_response_whose_entry_moved_is_reviewed_not_resent
+run_test "A10 a locked Keychain and a rejected credential suspend sending, keep the pending and read before writing on recovery" test_a10_keychain_and_credential_failures_suspend_sending_and_keep_the_pending
+run_test "item 3 a manual start or overlap blocks first; every free part is published after resume" test_item3_manual_detection_blocks_first_and_every_free_part_is_published_after_resume
+run_test "item 8 the detached sync inherits nothing; the base override needs test mode" test_item8_the_detached_sync_inherits_nothing_and_the_base_override_needs_test_mode
+run_test "item 10 a shared state directory and a symlinked lock are refused" test_item10_the_state_directory_must_be_private_and_the_lock_is_never_a_link
+run_test "crash before the POST, after the answer, and a kill mid-POST each leave one entry" test_crash_windows_each_leave_exactly_one_entry
+run_test "a timer started by track is never billed twice by automatic activity inside it" test_activity_during_a_track_start_timer_is_never_billed_twice
+run_test "a pause suspends automatic intervals until resume, so the paused span is never published" test_a_paused_timer_suspends_automatic_intervals_until_resume
+run_test "a review confirmed inside a published entry is never published on top of it" test_a_review_confirmed_inside_a_published_entry_is_never_published_on_top_of_it
+run_test "no automatic PUT or DELETE anywhere in the suite" test_no_automatic_put_or_delete_in_the_whole_suite
+
+printf '1..%s\n' "$TEST_NUMBER"

@@ -57,3 +57,6 @@ opencode/.config/opencode/*
 
 # Repository-owned SwiftPM build output.
 apps/FocusBreaks/.build/
+
+# Python bytecode never belongs in a package.
+__pycache__/
