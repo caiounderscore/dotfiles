@@ -1035,12 +1035,13 @@ def build_event(cfg, args):
     project (Git may run) and whether the selected tab is the signal's tab."""
     cwd, session = args.payload
     tab = test_env("TRACK_TAB") or os.environ.get("TRACK_TTY") or None
-    ev = {"id": os.urandom(6).hex(), "t": utc(now()), "source": args.source, "kind": args.kind, "tab": tab,
+    ev = {"id": os.urandom(6).hex(), "t": None, "source": args.source, "kind": args.kind, "tab": tab,
           "pid": None, "doubt": None, "session": session}
     if args.kind in WORK_KINDS:
         entry, _, _ = resolve(cfg, cwd or os.getcwd())
         if entry is not None and entry.get("project_id"):  # unmapped or explicit-only roots are not ours to count
             ev["pid"], ev["doubt"] = entry["project_id"], origin_doubt(foreground(), tab)
+    ev["t"] = utc(now())  # after the slow part: two tabs must not apply out of order and fake a clock going back
     return ev
 
 
