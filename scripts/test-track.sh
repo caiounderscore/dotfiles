@@ -929,6 +929,19 @@ test_crash_windows_each_leave_exactly_one_entry() {
   assert_eq 1 "$(sim_entries | jq length)" "mid: exactly one entry"
 }
 
+test_activity_during_a_track_start_timer_is_never_billed_twice() {
+  reset_sim
+  sync_config true
+  TRACK_NOW_T="$(tstamp 09:00:00)" run_in "$P/padoque" start
+  assert_eq 0 "$RC" "start"
+  local at
+  for at in 09:05:00 09:10:00 09:15:00 09:20:00 09:25:00 09:30:00; do sig "$at" zsh command /dev/ttys053; done
+  sync_at 10:00:00
+  assert_eq 0 "$RC" "sync"
+  assert_eq 1 "$(sim_entries | jq length)" "only the timer: the automatic interval inside it is not published"
+  assert_eq 1 "$(count_req POST)" "one POST in all"
+}
+
 test_no_automatic_put_or_delete_in_the_whole_suite() {
   [[ ! -s "$REQUEST_LOG.putdel" ]] || fail "automation sent a PUT or DELETE: $(<"$REQUEST_LOG.putdel")"
 }
@@ -969,6 +982,7 @@ run_test "item 3 a manual start or overlap blocks first; every free part is publ
 run_test "item 8 the detached sync inherits nothing; the base override needs test mode" test_item8_the_detached_sync_inherits_nothing_and_the_base_override_needs_test_mode
 run_test "item 10 a shared state directory and a symlinked lock are refused" test_item10_the_state_directory_must_be_private_and_the_lock_is_never_a_link
 run_test "crash before the POST, after the answer, and a kill mid-POST each leave one entry" test_crash_windows_each_leave_exactly_one_entry
+run_test "a timer started by track is never billed twice by automatic activity inside it" test_activity_during_a_track_start_timer_is_never_billed_twice
 run_test "no automatic PUT or DELETE anywhere in the suite" test_no_automatic_put_or_delete_in_the_whole_suite
 
 printf '1..%s\n' "$TEST_NUMBER"

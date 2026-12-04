@@ -1229,10 +1229,9 @@ def iid_of(item):
 
 
 def known_ids(state):
-    """Ids of entries track made: the intervals it published and its own running timer."""
-    ids = {c["sent"] for c in closed_items(state) if "sent" in c}
-    ids.add((state.get("cli_timer") or {}).get("id"))
-    return ids - {None}
+    """Ids of entries track published from intervals. A timer made by `track start` is not here: it is time already
+    billed, so an automatic interval inside it is an overlap like any other."""
+    return {c["sent"] for c in closed_items(state) if "sent" in c}
 
 
 def span(entry):
