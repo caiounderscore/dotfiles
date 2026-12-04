@@ -1316,8 +1316,14 @@ def flag(state, iid, why):
 
 
 def mark_sent(state, iid, eid):
-    find_closed(state, iid)["sent"] = eid
+    item = find_closed(state, iid)
+    item["sent"], item["sent_at"] = eid, utc(provider_now())
     (state.get("ops") or {}).pop(iid, None)
+
+
+def sent_time(c):
+    """When the re-check window starts counting: the publication, or the interval's end in state older than sent_at."""
+    return at(c.get("sent_at") or c["end"])
 
 
 def entry_path(cfg):
@@ -1333,7 +1339,7 @@ def reconcile_cycle(cfg, prov, ctx):
     items = closed_items(state)
     pending = sorted((c for c in items if "sent" not in c), key=lambda c: c["start"])
     window_h = timedelta(hours=knob(cfg, "sync_recheck_hours", 24, 1, 720))
-    recheck = [c for c in items if "sent" in c and at(c["end"]) >= t - window_h]
+    recheck = [c for c in items if "sent" in c and sent_time(c) >= t - window_h]
     if not (pending or recheck):
         return
     subjects = pending + recheck
@@ -1434,7 +1440,7 @@ def sync_cycle(cfg, args):
         mapped = {e.get("project_id") for e in cfg["projects"]}
         for c in list(act.get("closed", [])):
             c.setdefault("iid", iid_of(c))
-            if "sent" in c and at(c["end"]) < t - window_h:  # past the re-check window: forgotten
+            if "sent" in c and sent_time(c) < t - window_h:  # past the re-check window: forgotten
                 act["closed"].remove(c)
             elif "sent" not in c and c["project_id"] not in mapped:  # no project to publish to: review once, no requests
                 to_review(state, c, c["start"], c["end"], "project not in the map")
