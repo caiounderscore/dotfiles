@@ -104,21 +104,12 @@ Preview first; this is read-only:
 bash scripts/setup-ai.sh
 ```
 
-The content and structure scan can take about a minute with roughly 3,000 installed skill
-directories.
-
 The preview:
 
 - fails before migration if `~/.agents`, `~/.claude`, `~/.codex`, or `~/.openclaude` is a folded Stow link into
   this repository, preventing runtime writes from landing in Git;
 - rejects source-package entries outside the documented shared files and client adapters, so
   Git-ignored runtime state cannot be linked by Stow;
-- hashes paths, contents, link targets, and executable state for valid top-level skills, then
-  reports identical, singular-only, plural-only, and conflicting names;
-- plans copies for singular-only skills without overwriting canonical entries, resolving a
-  top-level skill link into a real directory while preserving links inside the skill;
-- excludes repository-managed language skills from generic copying;
-- preserves same-name/different-content conflicts in both roots;
 - simulates Stow for `ai`, `claude`, `codex`, `openclaude`, and `opencode`, skipping
   `claude/.claude/settings.json` and `codex/.codex/hooks.json`. Clients and tools such as Orca
   rewrite those at runtime, so each is copied only when the home file is missing, and an older
@@ -126,8 +117,7 @@ The preview:
 - links each repository skill under `~/.agents/skills` as a whole directory, because Codex skips a
   skill whose `SKILL.md` is a symlink. Per-file Stow links are backed up and replaced; a skill
   directory holding anything else is kept and reported;
-- shows language-log migration, per-machine warm-up preference migration, backups, and link
-  replacements.
+- shows backups and link replacements.
 
 After reviewing the preview, apply explicitly:
 
@@ -135,19 +125,8 @@ After reviewing the preview, apply explicitly:
 bash scripts/setup-ai.sh --apply
 ```
 
-The script never deletes either skill root. It copies only absent singular-only skills,
-keeps conflicts untouched, backs up every replaced live symlink, and points
-`~/.claude/skills` at the plural canonical root. Existing English state migrates only when
-the neutral destination is absent or identical. Divergent German logs are backed up and
-stored under distinct `migration-conflicts/` names; no canonical German history is chosen
-until the files are reconciled manually. If the old unsupported
-`~/.claude/settings.local.json` contains the warm-up hook, its opt-in intent migrates to the
-neutral marker; the file remains untouched and the script warns that any other keys need
-manual review.
-
-Relinking changes which same-name conflict is active in Claude: after migration, Claude uses
-the plural-root version while the singular-root version remains available for review and
-rollback. Review the conflict list before applying if version changes are a concern.
+The script never deletes either skill root, backs up every replaced live symlink, and points
+`~/.claude/skills` at the canonical root.
 
 The legacy sources remain in place for rollback. To roll back a replaced link, inspect the
 reported timestamped backup and move that saved symlink back only after previewing the
