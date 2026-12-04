@@ -114,6 +114,13 @@ def load_config():
         raise Fail("the map in ~/.config/track/config.json is unreadable or not valid JSON")
     if not isinstance(cfg.get("projects"), list):
         raise Fail("the map needs a 'projects' list")
+    owner = {}
+    for e in cfg["projects"]:
+        if isinstance(e, dict) and isinstance(e.get("root"), str):
+            other = owner.setdefault(real(e["root"]), e)
+            if other.get("project_id") != e.get("project_id"):  # the JSON order would otherwise pick the client
+                raise Fail("the map has two projects (%s and %s) with the same root %s" % (
+                    other.get("project_id"), e.get("project_id"), real(e["root"])))
     return cfg
 
 
