@@ -132,6 +132,9 @@ done
 : >"$tmp/mains"
 add_main() { grep -qxF -- "$1" "$tmp/mains" || printf '%s\n' "$1" >>"$tmp/mains"; }
 
+# Each scan runs as its own statement: inside a process substitution a find error (an unreadable directory that
+# hides another checkout) would be ignored.
+find "$src" -name .git -prune -print0 >"$tmp/found-git" || die "cannot scan $src completely for Git checkouts, nothing moved"
 while IFS= read -r -d '' g; do
   dir="${g%/.git}"
   if [[ -d "$g" && ! -L "$g" ]]; then
@@ -149,15 +152,17 @@ while IFS= read -r -d '' g; do
       block "linked worktree of a bare or unusual repository, cannot repair or verify: $dir"
     fi
   fi
-done < <(find "$src" -name .git -prune -print0 | sort -z)
+done < <(sort -z "$tmp/found-git")
 
 # Bare repositories hold no .git entry: an objects directory next to HEAD and refs.
+find "$src" -name .git -prune -o -name objects -type d -prune -print0 >"$tmp/found-objects" ||
+  die "cannot scan $src completely for bare repositories, nothing moved"
 while IFS= read -r -d '' o; do
   dir="${o%/objects}"
   if [[ -f "$dir/HEAD" && -d "$dir/refs" ]]; then
     block "bare repository, cannot repair or verify: $dir"
   fi
-done < <(find "$src" -name .git -prune -o -name objects -type d -prune -print0 | sort -z)
+done < <(sort -z "$tmp/found-objects")
 
 [[ -s "$tmp/mains" ]] || [[ ${#blockers[@]} -gt 0 ]] || die "no Git checkouts found under $src"
 
@@ -318,7 +323,7 @@ if ((!refs && ws_checked)); then printf '  none found\n'; fi
 if [[ -e "$dst" || -L "$dst" ]]; then
   if [[ ! -d "$dst" || -L "$dst" ]]; then
     block "destination exists and is not a directory: $dst"
-  elif [[ -n "$(find "$dst" -mindepth 1 -maxdepth 1 -print -quit)" ]]; then
+  elif find "$dst" -mindepth 1 -maxdepth 1 -print -quit >"$tmp/occupied" || die "cannot read $dst, nothing moved"; [[ -s "$tmp/occupied" ]]; then
     block "destination is occupied: $dst"
   fi
 fi
@@ -327,7 +332,9 @@ while [[ -n "$anc" && ! -d "$anc" ]]; do anc="${anc%/*}"; done
 [[ -n "$anc" ]] || anc=/
 [[ "$(device "$src")" == "$(device "$anc")" ]] ||
   block "source and destination are on different filesystems; no copy fallback"
-if [[ "$(find "$src" -type d | wc -l)" != "$(find "$src" -xdev -type d | wc -l)" ]]; then
+find "$src" -type d >"$tmp/dirs" || die "cannot scan $src completely, nothing moved"
+find "$src" -xdev -type d >"$tmp/dirs-xdev" || die "cannot scan $src completely, nothing moved"
+if [[ "$(wc -l <"$tmp/dirs")" != "$(wc -l <"$tmp/dirs-xdev")" ]]; then
   block "a mount point lies inside the source tree: mv would not be a rename"
 fi
 
