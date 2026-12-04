@@ -542,7 +542,10 @@ def project_problem(cfg, prov, entry):
     if not writing(cfg) or pid in prov.verdicts:
         return prov.verdicts.get(pid)
     if prov.catalog is None:
-        prov.catalog = prov.projects(cfg["workspace_id"])
+        try:
+            prov.catalog = prov.projects(cfg["workspace_id"])
+        except (Refused, Rejected):  # this endpoint alone must not hold the credential or start a long cooldown
+            raise Transient("the project list could not be read; nothing was written", "server")
     proj = next((p for p in prov.catalog if p.get("id") == pid), None)
     ok = proj is not None and proj.get("client_id") == entry.get("client_id") and proj.get("active", True)
     prov.verdicts[pid] = None if ok else ("project %s is missing, archived or linked to another client in Toggl; "
