@@ -643,7 +643,7 @@ import importlib.machinery, importlib.util, json, os, sys, tempfile
 loader = importlib.machinery.SourceFileLoader("track_cli", sys.argv[1])
 mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("track_cli", loader))
 loader.exec_module(mod)
-path = os.path.join(tempfile.mkdtemp(), "hooks.json")
+path = os.path.join(os.path.realpath(tempfile.mkdtemp()), "hooks.json")  # the installer refuses a symlinked directory (macOS /var)
 open(path, "w").write('{"hooks":{}}\n')
 plan = mod.plan_hooks(path, "claude")
 open(path, "w").write('{"hooks":{},"changed":"meanwhile"}\n')
