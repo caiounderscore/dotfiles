@@ -213,7 +213,7 @@ def parts(path):
 
 
 def under(path, root):
-    """Component-wise prefix test: 'opsteam/superlogica-old' is not under 'opsteam/superlogica'."""
+    """Component-wise prefix test: 'oakteam/summerfield-old' is not under 'oakteam/summerfield'."""
     a, b = parts(path), parts(root)
     return a[:len(b)] == b
 

@@ -111,13 +111,13 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import urlparse, parse_qs
 
 TOKEN, LOG, PORTFILE, WID = os.environ["SIM_TOKEN"], os.environ["SIM_LOG"], os.environ["SIM_PORT"], 1000
-CLIENTS = [dict(id=11, name="Opsteam", archived=False), dict(id=12, name="Padoque", archived=False),
-           dict(id=13, name="BladeCP", archived=False), dict(id=14, name="OtherCo", archived=False),
+CLIENTS = [dict(id=11, name="Oakteam", archived=False), dict(id=12, name="Pradera", archived=False),
+           dict(id=13, name="BirchCo", archived=False), dict(id=14, name="OtherCo", archived=False),
            dict(id=15, name="OldCo", archived=True)]
-PROJECTS = [dict(id=21, name="Superlógica", client_id=11, active=True),
+PROJECTS = [dict(id=21, name="Súmmerfield", client_id=11, active=True),
             dict(id=22, name="Data Consulting", client_id=12, active=True),
             dict(id=23, name="Platform Engineering", client_id=13, active=True),
-            dict(id=24, name="Superlógica", client_id=14, active=True),
+            dict(id=24, name="Súmmerfield", client_id=14, active=True),
             dict(id=25, name="Fourth", client_id=12, active=True),
             dict(id=26, name="Archived", client_id=11, active=False),
             dict(id=27, name="Twin", client_id=12, active=True),
@@ -266,10 +266,10 @@ write_config() {
     {writing: $writing, workspace_id: 1000, description: "Consultoria de infraestrutura",
      keychain: {service: "svc-generic", account: "acct-generic"},
      projects: ([
-      {root: "~/projects/padoque", client: "Padoque", project: "Data Consulting", client_id: 12, project_id: 22},
-      {root: "~/projects/bladecp", client: "BladeCP", project: "Platform Engineering", client_id: 13, project_id: 23},
-      {root: "~/projects/opsteam/superlogica", client: "Opsteam", project: "Superlógica", client_id: 11, project_id: 21, tags: ["remote"]},
-      {root: "~/projects/opsteam", client: "Opsteam", client_id: 11, explicit_project: true}
+      {root: "~/projects/pradera", client: "Pradera", project: "Data Consulting", client_id: 12, project_id: 22},
+      {root: "~/projects/birchco", client: "BirchCo", project: "Platform Engineering", client_id: 13, project_id: 23},
+      {root: "~/projects/oakteam/summerfield", client: "Oakteam", project: "Súmmerfield", client_id: 11, project_id: 21, tags: ["remote"]},
+      {root: "~/projects/oakteam", client: "Oakteam", client_id: 11, explicit_project: true}
      ] + (if $extra then [$extra] else [] end))}' >"$CONFIG_FILE"
 }
 
@@ -290,14 +290,14 @@ reset_sim() { sim __reset; : >"$REQUEST_LOG"; rm -f "$STATE_FILE"; }
 # ---------------------------------------------------------------- fixtures
 
 readonly P="$TEST_HOME/projects"
-create_repository "$P/padoque"
-create_repository "$P/bladecp"
-create_repository "$P/opsteam/superlogica"
-create_repository "$P/opsteam/superlogica-old"
-create_repository "$P/opsteam/other"
-mkdir -p "$P/padoque/nested/deep" "$P/opsteam/superlogica/pkg"
-create_repository "$P/padoque/vendor/inner"
-ln -s "$P/bladecp" "$TEST_ROOT_REAL/link-to-bladecp"
+create_repository "$P/pradera"
+create_repository "$P/birchco"
+create_repository "$P/oakteam/summerfield"
+create_repository "$P/oakteam/summerfield-old"
+create_repository "$P/oakteam/other"
+mkdir -p "$P/pradera/nested/deep" "$P/oakteam/summerfield/pkg"
+create_repository "$P/pradera/vendor/inner"
+ln -s "$P/birchco" "$TEST_ROOT_REAL/link-to-birchco"
 write_config false
 
 # ---------------------------------------------------------------- tests
@@ -311,9 +311,9 @@ test_setup_validates_ids_and_preserves_hooks() {
 
   run_in "$TEST_HOME" setup
   assert_eq 0 "$RC" "first setup exit"
-  assert_in "$OUT" "Padoque / Data Consulting: client_id=12 project_id=22 -> active" "padoque link"
-  assert_in "$OUT" "BladeCP / Platform Engineering: client_id=13 project_id=23 -> active" "bladecp link"
-  assert_in "$OUT" "Opsteam / Superlógica: client_id=11 project_id=21 -> active" "homonym resolves to its own client by ID"
+  assert_in "$OUT" "Pradera / Data Consulting: client_id=12 project_id=22 -> active" "pradera link"
+  assert_in "$OUT" "BirchCo / Platform Engineering: client_id=13 project_id=23 -> active" "birchco link"
+  assert_in "$OUT" "Oakteam / Súmmerfield: client_id=11 project_id=21 -> active" "homonym resolves to its own client by ID"
   cp "$OUT" "$TEST_ROOT_REAL/setup1"
   run_in "$TEST_HOME" setup
   assert_eq 0 "$RC" "second setup exit"
@@ -325,15 +325,15 @@ test_setup_validates_ids_and_preserves_hooks() {
 status_in() { run_in "$1" status; assert_eq 0 "$RC" "status exit"; }
 
 test_roots_nested_symlink() {
-  status_in "$P/padoque"; assert_in "$OUT" "client: Padoque" "padoque root"
-  status_in "$P/bladecp"; assert_in "$OUT" "client: BladeCP" "bladecp root"
-  status_in "$P/opsteam/superlogica/pkg"
-  assert_in "$OUT" "client: Opsteam" "superlogica client"
-  assert_in "$OUT" "project: Superlógica" "superlogica project"
-  status_in "$P/padoque/nested/deep"; assert_in "$OUT" "project: Data Consulting" "nested directory"
-  status_in "$P/padoque/vendor/inner"; assert_in "$OUT" "project: Data Consulting" "nested repository"
-  status_in "$TEST_ROOT_REAL/link-to-bladecp"; assert_in "$OUT" "client: BladeCP" "symlink resolved physically"
-  status_in "$P/opsteam/other"; assert_in "$OUT" "unmapped" "generic Opsteam root needs explicit project"
+  status_in "$P/pradera"; assert_in "$OUT" "client: Pradera" "pradera root"
+  status_in "$P/birchco"; assert_in "$OUT" "client: BirchCo" "birchco root"
+  status_in "$P/oakteam/summerfield/pkg"
+  assert_in "$OUT" "client: Oakteam" "summerfield client"
+  assert_in "$OUT" "project: Súmmerfield" "summerfield project"
+  status_in "$P/pradera/nested/deep"; assert_in "$OUT" "project: Data Consulting" "nested directory"
+  status_in "$P/pradera/vendor/inner"; assert_in "$OUT" "project: Data Consulting" "nested repository"
+  status_in "$TEST_ROOT_REAL/link-to-birchco"; assert_in "$OUT" "client: BirchCo" "symlink resolved physically"
+  status_in "$P/oakteam/other"; assert_in "$OUT" "unmapped" "generic Oakteam root needs explicit project"
   assert_not_in "$OUT" "client:" "no client for the generic root"
 }
 
@@ -343,14 +343,14 @@ test_observation_performs_zero_mutations() {
   local cmd
   for cmd in "start" "stop" "pause" "resume" "switch" "add --start 2026-12-03T10:00:00-03:00 --stop 2026-12-03T10:30:00-03:00"; do
     # shellcheck disable=SC2086
-    run_in "$P/padoque" $cmd
+    run_in "$P/pradera" $cmd
     [[ $RC -eq 0 || "$cmd" == resume ]] || fail "$cmd exited $RC"
   done
   assert_eq 0 "$(mutations)" "no provider mutation in observation"
-  run_in "$P/padoque" start
+  run_in "$P/pradera" start
   assert_in "$OUT" "observation: would send POST /workspaces/1000/time_entries" "prints the request"
   assert_in "$OUT" "Consultoria de infraestrutura" "generic description"
-  status_in "$P/padoque"; assert_in "$OUT" "mode: observation" "observation is the default"
+  status_in "$P/pradera"; assert_in "$OUT" "mode: observation" "observation is the default"
 }
 
 test_failures_are_reported_and_token_never_leaks() {
@@ -358,28 +358,28 @@ test_failures_are_reported_and_token_never_leaks() {
   reset_sim
   # Token absent from stdout, stderr, state, and the process arguments while a request is in flight.
   sim "__delay?s=1.5"
-  run_in "$P/padoque" start &
+  run_in "$P/pradera" start &
   local pid_wait=$!
   sleep 0.5
   # shellcheck disable=SC2009
   ps -ww -eo args | grep -F "$TOKEN" | grep -v grep && fail "token visible in process arguments"
   wait "$pid_wait" || true
   sim "__delay?s=0"
-  run_in "$P/padoque" status
-  run_in "$P/padoque" start
+  run_in "$P/pradera" status
+  run_in "$P/pradera" start
   [[ -f "$STATE_FILE" ]] || fail "state file missing after start"
   local f
   for f in "$OUT" "$ERR" "$STATE_FILE" "$SECURITY_LOG"; do assert_not_in "$f" "$TOKEN" "token leaked into $f"; done
   assert_in "$SECURITY_LOG" "find-generic-password -s svc-generic -a acct-generic -w" "keychain entry uses the generic description"
 
   rm "$TOKEN_FILE"
-  run_in "$P/padoque" status
+  run_in "$P/pradera" status
   assert_in "$OUT" "timer: unavailable (credential unavailable)" "credential unavailable"
   printf '%s\n' "$TOKEN" >"$TOKEN_FILE"
 
-  TRACK_API_BASE_OVERRIDE="http://127.0.0.1:1/api/v9" run_in "$P/padoque" status
+  TRACK_API_BASE_OVERRIDE="http://127.0.0.1:1/api/v9" run_in "$P/pradera" status
   assert_in "$OUT" "timer: unavailable (provider unreachable)" "provider unreachable"
-  TRACK_API_BASE_OVERRIDE="https://example.com/api/v9" run_in "$P/padoque" start
+  TRACK_API_BASE_OVERRIDE="https://example.com/api/v9" run_in "$P/pradera" start
   assert_eq 1 "$RC" "non-loopback override refused for start path"
   assert_in "$ERR" "only a loopback host" "non-loopback override refused"
   assert_not_in "$ERR" "example.com" "refusal does not echo the URL"
@@ -389,13 +389,13 @@ test_state_is_never_guessed_and_is_written_privately() {
   reset_sim
   write_config true
   write_state '{broken'
-  run_in "$P/padoque" start
+  run_in "$P/pradera" start
   assert_eq 1 "$RC" "corrupt state"
   assert_in "$ERR" "state.json" "message names the file"
   assert_eq 0 "$(count_req POST)" "nothing mutated with a corrupt state"
   assert_eq '{broken' "$(<"$STATE_FILE")" "corrupt state left untouched"
   rm -f -- "$STATE_FILE"
-  run_in "$P/padoque" start; assert_eq 0 "$RC" "start with no state"
+  run_in "$P/pradera" start; assert_eq 0 "$RC" "start with no state"
   assert_eq 600 "$(python3 -c 'import os, sys; print(format(os.stat(sys.argv[1]).st_mode & 0o777, "o"))' "$STATE_FILE")" "state mode"
   assert_eq "lock state.json" "$(ls -A "$(dirname -- "$STATE_FILE")" | tr '\n' ' ' | sed 's/ $//')" "no temp files left behind"
 }
@@ -412,11 +412,11 @@ tstamp() { case "$1" in *T*) printf '%s' "$1" ;; *) printf '2026-12-03T%s-03:00'
 sig() {
   local fg="${FG_JSON:-$(jq -nc --arg t "$4" '{status: "ok", tab: $t}')}"
   TRACK_NOW_T="$(tstamp "$1")" TRACK_TAB_T="$4" TRACK_FOREGROUND_T="$fg" \
-    run_in "${SIG_DIR:-$P/padoque}" signal --source "$2" --kind "$3" <"${SIG_STDIN:-/dev/null}"
+    run_in "${SIG_DIR:-$P/pradera}" signal --source "$2" --kind "$3" <"${SIG_STDIN:-/dev/null}"
   [[ $RC -ne 0 ]] || check_invariants
 }
 status_at() {
-  TRACK_NOW_T="$(tstamp "$1")" run_in "${SIG_DIR:-$P/padoque}" status
+  TRACK_NOW_T="$(tstamp "$1")" run_in "${SIG_DIR:-$P/pradera}" status
   [[ $RC -ne 0 ]] || check_invariants
 }
 state_q() { jq -cS "$1" "$STATE_FILE"; }
@@ -573,13 +573,13 @@ test_review9_overrides_need_test_mode_and_the_provider_clock_is_real() {
   year=$(date -u +%Y)
   # No test mode: the clock, the tab and the foreground override are ignored; the default Mac path confirms nothing.
   TRACK_TEST_T="" TRACK_NOW_T="2020-01-01T00:00:00Z" TRACK_TAB_T="$tab" TRACK_TTY_T="$tab" \
-    TRACK_FOREGROUND_T="$(jq -nc --arg t "$tab" '{status: "ok", tab: $t}')" run_in "$P/padoque" signal --source zsh --kind command
+    TRACK_FOREGROUND_T="$(jq -nc --arg t "$tab" '{status: "ok", tab: $t}')" run_in "$P/pradera" signal --source zsh --kind command
   assert_eq 0 "$RC" "signal exit"
   no_interval || fail "an override confirmed work outside test mode"
   assert_eq '["foreground unmapped"]' "$(state_q '[.activity.candidates[].reason]')" "the real-Mac default: every action is a candidate"
   assert_eq false "$(state_q '.activity.candidates[0].at | startswith("2020")')" "the clock override is ignored"
   assert_eq null "$(state_q '.activity.closed // null')" "zero confirmed time"
-  TRACK_TEST_T="" run_in "$P/padoque" status
+  TRACK_TEST_T="" run_in "$P/pradera" status
   assert_in "$OUT" "origin uncertain" "status explains the limitation on a real Mac"
 
   # The provider-facing paths never use a forged clock.
@@ -675,7 +675,7 @@ closed_state() {
   write_state "{\"activity\":{\"closed\":[${items%,}]}}"
 }
 sync_at() {
-  TRACK_NOW_T="$(tstamp "$1")" run_in "$P/padoque" sync "${@:2}"
+  TRACK_NOW_T="$(tstamp "$1")" run_in "$P/pradera" sync "${@:2}"
   [[ $RC -ne 0 ]] || check_invariants
 }
 manual_entries() { sim_entries | jq -c '[.[] | select(.created_with == "mobile")]'; }
@@ -728,11 +728,11 @@ test_a09_manual_start_between_read_and_write_is_kept_and_blocks_until_resume() {
   assert_in "$OUT" "external: manual" "the block survives the restart"
   assert_eq "$manual" "$(manual_entries)" "the manual timer is still intact"
 
-  run_in "$P/padoque" resume
+  run_in "$P/pradera" resume
   assert_eq 1 "$RC" "resume refuses while the manual timer still runs"
   assert_eq '"manual"' "$(state_q .external.kind)" "the block stays"
   sim __edit '{"id":1,"stop":"2026-12-03T12:50:00Z","duration":1800}'
-  run_in "$P/padoque" resume
+  run_in "$P/pradera" resume
   assert_eq 0 "$RC" "resume after the manual timer ended"
   assert_eq null "$(state_q '.external // null')" "track resume lifts the block"
   sig 10:00:00 zsh command /dev/ttys053
@@ -859,7 +859,7 @@ geometry() {
   assert_eq 0 "$(count_req POST)" "$1: nothing is published in the cycle that detects the manual entry"
   assert_eq '"manual"' "$(state_q .external.kind)" "$1: the block is set first"
   assert_eq "$5" "$(uncertain_q)" "$1: only the contested overlap is in review"
-  run_in "$P/padoque" resume
+  run_in "$P/pradera" resume
   assert_eq 0 "$RC" "$1: resume"
   sync_at 09:40:00
   assert_eq "$4" "$(track_entries)" "$1: every free part is published as its own entry"
@@ -910,7 +910,7 @@ PY
   # Behaviour: outside test mode a loopback override reaches nobody (a dead proxy stands in for the real host).
   reset_sim
   write_config true
-  https_proxy=http://127.0.0.1:1 HTTPS_PROXY=http://127.0.0.1:1 TRACK_TEST_T="" run_in "$P/padoque" status
+  https_proxy=http://127.0.0.1:1 HTTPS_PROXY=http://127.0.0.1:1 TRACK_TEST_T="" run_in "$P/pradera" status
   assert_eq 0 "$(request_count)" "no request reaches the recorder without test mode"
 }
 
@@ -976,7 +976,7 @@ test_crash_windows_each_leave_exactly_one_entry() {
 test_activity_during_a_track_start_timer_is_never_billed_twice() {
   reset_sim
   sync_config true
-  TRACK_NOW_T="$(tstamp 09:00:00)" run_in "$P/padoque" start
+  TRACK_NOW_T="$(tstamp 09:00:00)" run_in "$P/pradera" start
   assert_eq 0 "$RC" "start"
   local at
   for at in 09:05:00 09:10:00 09:15:00 09:20:00 09:25:00 09:30:00; do sig "$at" zsh command /dev/ttys053; done
@@ -989,14 +989,14 @@ test_activity_during_a_track_start_timer_is_never_billed_twice() {
 test_a_paused_timer_suspends_automatic_intervals_until_resume() {
   reset_sim
   sync_config true
-  run_in "$P/padoque" start
+  run_in "$P/pradera" start
   assert_eq 0 "$RC" "start"
-  run_in "$P/padoque" pause
+  run_in "$P/pradera" pause
   assert_eq 0 "$RC" "pause"
   sig 10:02:00 zsh command /dev/ttys053
   sig 10:07:00 zsh command /dev/ttys053
   no_interval || fail "a signal opened an interval while paused"
-  run_in "$P/padoque" resume
+  run_in "$P/pradera" resume
   assert_eq 0 "$RC" "resume"
   sync_at 12:00:00
   assert_eq 0 "$RC" "sync"
@@ -1011,14 +1011,14 @@ test_a_review_confirmed_inside_a_published_entry_is_never_published_on_top_of_it
   assert_eq 1 "$(count_req POST)" "A is published"
   local at fg='{"status":"ok","tab":"/dev/ttys053"}'  # not `sig`: its checks reject a window inside a confirmed interval
   for at in 09:03:00 09:05:00; do
-    TRACK_NOW_T="$(tstamp "$at")" TRACK_TAB_T=/dev/ttys053 TRACK_FOREGROUND_T="$fg" run_in "$P/bladecp" signal --source zsh --kind command
+    TRACK_NOW_T="$(tstamp "$at")" TRACK_TAB_T=/dev/ttys053 TRACK_FOREGROUND_T="$fg" run_in "$P/birchco" signal --source zsh --kind command
   done
   assert_eq '[["2026-12-03T12:03:00Z","2026-12-03T12:05:00Z","clock"]]' "$(uncertain_q)" "late signals make a window inside A"
   local id
   id=$(state_q '.activity.uncertain[0] | "w|\(.project_id)|\(.start)|\(.end)"' | tr -d '"' | tr -d '\n' | shasum -a 256 | cut -c1-16)
-  TRACK_NOW_T="$(tstamp 09:11:00)" run_in "$P/padoque" review "$id" --confirm "Platform Engineering"
+  TRACK_NOW_T="$(tstamp 09:11:00)" run_in "$P/pradera" review "$id" --confirm "Platform Engineering"
   assert_eq 0 "$RC" "review"
-  TRACK_NOW_T="$(tstamp 09:12:00)" run_in "$P/padoque" sync
+  TRACK_NOW_T="$(tstamp 09:12:00)" run_in "$P/pradera" sync
   assert_eq '[[22,"2026-12-03T12:00:00Z","2026-12-03T12:08:00Z",480]]' "$(track_entries)" "nothing is published on top of A"
 }
 

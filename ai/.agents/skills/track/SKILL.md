@@ -1,6 +1,6 @@
 ---
 name: track
-description: Query and control the Toggl Track timer for the current workspace through the `track` CLI. Use when the user asks which client or project the current path maps to, what timer is running, to start, pause, resume, switch, stop or add a time entry, or to generate the Opsteam mirror, the internal fee report or the BladeCP time allocation.
+description: Query and control the Toggl Track timer for the current workspace through the `track` CLI. Use when the user asks which client or project the current path maps to, what timer is running, to start, pause, resume, switch, stop or add a time entry, or to generate the Oakteam mirror, the internal fee report or the BirchCo time allocation.
 ---
 
 # Track
@@ -50,6 +50,6 @@ Rules:
 
 - Observation is the default. Unless the private map sets `"writing": true`, mutating commands print what they would send and change nothing. Say so when you report their output.
 - A timer that `track` did not start is never stopped, adopted or switched. If a command refuses for that reason, report it and let the user decide.
-- The generic Opsteam root has no project of its own; pass `--project`. "unmapped" output means no attribution: do not guess a client from a directory name.
+- The generic Oakteam root has no project of its own; pass `--project`. "unmapped" output means no attribution: do not guess a client from a directory name.
 - The map lives in `~/.config/track/config.json`; `docs/track.config.example.json` in the dotfiles shows the shape. Adding a project is configuration only.
 - Never print, request or store the API token. Report "credential unavailable" or "provider unreachable" as the CLI states them.
