@@ -15,8 +15,6 @@ struct CalendarCoordinatorTests {
         )
 
         #expect(result.busyIntervals.isEmpty)
-        #expect(result.mode.localTimersEnabled)
-        #expect(result.mode.calendarWritesEnabled == false)
         #expect(result.mode.warning != nil)
     }
 
@@ -36,7 +34,6 @@ struct CalendarCoordinatorTests {
         )
 
         #expect(result.busyIntervals == [event])
-        #expect(result.mode.calendarWritesEnabled == false)
         #expect(result.mode.warning == nil)
     }
 }

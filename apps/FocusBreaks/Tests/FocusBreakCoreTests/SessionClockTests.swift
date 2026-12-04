@@ -24,8 +24,6 @@ struct SessionClockTests {
             revision: 2
         )
 
-        #expect(SessionClock.didCompleteSession(from: previous, to: completed))
-        #expect(SessionClock.didCompleteSession(from: previous, to: previous) == false)
         #expect(SessionClock.didCompleteSchedule(
             from: previous,
             to: completed,

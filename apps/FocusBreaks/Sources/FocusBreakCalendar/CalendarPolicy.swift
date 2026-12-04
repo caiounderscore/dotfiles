@@ -24,19 +24,13 @@ public protocol CalendarEventSourcing: AnyObject {
 }
 
 public struct CalendarOperatingMode: Equatable, Sendable {
-    public let localTimersEnabled: Bool
-    public let calendarWritesEnabled: Bool
     public let warning: String?
 
     public static let readOnly = CalendarOperatingMode(
-        localTimersEnabled: true,
-        calendarWritesEnabled: false,
         warning: nil
     )
 
     public static let degraded = CalendarOperatingMode(
-        localTimersEnabled: true,
-        calendarWritesEnabled: false,
         warning: "Calendar coordination is unavailable. Local timers remain active; calendar writes are disabled."
     )
 }

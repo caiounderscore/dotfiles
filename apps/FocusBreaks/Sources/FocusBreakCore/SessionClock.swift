@@ -13,16 +13,6 @@ public struct FocusEndingWarning: Equatable, Sendable {
 public enum SessionClock {
     public static let focusEndingWarningLeadTime: TimeInterval = 5 * 60
 
-    public static func didCompleteSession(
-        from previous: SessionSnapshot,
-        to current: SessionSnapshot
-    ) -> Bool {
-        previous.phase == .working
-            && previous.currentInterval?.kind == .work
-            && current.phase == .completed
-            && current.currentInterval == nil
-    }
-
     public static func didCompleteSchedule(
         from previous: SessionSnapshot,
         to current: SessionSnapshot,

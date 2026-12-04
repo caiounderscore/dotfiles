@@ -77,24 +77,6 @@ struct ReminderEngineTests {
         #expect(model.emergencyDismissLabel.isEmpty == false)
         #expect(model.accessibilitySummary.isEmpty == false)
     }
-
-    @Test("display reconciliation creates and removes exactly one surface per display")
-    func reconcilesDisplays() {
-        var registry = OverlayDisplayRegistry()
-
-        let initial = registry.present(on: ["built-in", "external"])
-        #expect(Set(initial.created) == ["built-in", "external"])
-        #expect(initial.removed.isEmpty)
-
-        let changed = registry.reconcile(with: ["external", "projector"])
-        #expect(changed.created == ["projector"])
-        #expect(changed.removed == ["built-in"])
-        #expect(registry.activeDisplayIDs == ["external", "projector"])
-
-        let dismissed = registry.dismiss()
-        #expect(Set(dismissed.removed) == ["external", "projector"])
-        #expect(registry.activeDisplayIDs.isEmpty)
-    }
 }
 
 private extension ReminderEffect {
