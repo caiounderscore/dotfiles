@@ -30,12 +30,7 @@ export AI_CLIENT_TEST_LOG="$TEST_ROOT/client.log"
 source "$REPO_DIR/zsh/.aliases"
 
 codex --resume
-if [[ "$OSTYPE" == darwin* ]]; then
-  [[ "$(<"$AI_CLIENT_TEST_LOG")" == "--enable prevent_idle_sleep --resume" ]] ||
-    fail "codex did not enable turn-scoped sleep prevention or preserve its arguments"
-else
-  [[ "$(<"$AI_CLIENT_TEST_LOG")" == "--resume" ]] ||
-    fail "codex arguments were not preserved on a non-macOS host"
-fi
+[[ "$(<"$AI_CLIENT_TEST_LOG")" == "--enable prevent_idle_sleep --resume" ]] ||
+  fail "codex did not enable turn-scoped sleep prevention or preserve its arguments"
 
 print -- 'Codex sleep-prevention tests passed'
