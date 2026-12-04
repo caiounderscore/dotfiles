@@ -190,14 +190,10 @@ public enum SessionPlanError: Error, Equatable {
 public struct DailySessionPlan: Codable, Equatable, Sendable {
     public let localDay: String
     public let intervals: [FocusInterval]
-    public let selectedCalendarIdentifier: String?
-    public let calendarWritesConfirmed: Bool
 
     public init(
         localDay: String,
-        intervals: [FocusInterval],
-        selectedCalendarIdentifier: String? = nil,
-        calendarWritesConfirmed: Bool = false
+        intervals: [FocusInterval]
     ) throws {
         guard localDay.isEmpty == false,
               intervals.isEmpty == false,
@@ -214,8 +210,6 @@ public struct DailySessionPlan: Codable, Equatable, Sendable {
 
         self.localDay = localDay
         self.intervals = intervals
-        self.selectedCalendarIdentifier = selectedCalendarIdentifier
-        self.calendarWritesConfirmed = calendarWritesConfirmed
     }
 }
 

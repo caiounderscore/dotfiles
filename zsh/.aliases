@@ -304,10 +304,6 @@ kprodtalos-off() {
   echo "Returned to the default kubeconfig ($(kubectl config current-context 2>/dev/null || echo unknown))."
 }
 
-# Backward-compatible names for shells or notes that used the original typo.
-kprdtalos() { kprodtalos "$@"; }
-kprdtalos-off() { kprodtalos-off "$@"; }
-
 kprod-clean() {
   if [ "${KUBECONFIG:-}" = "$K8S_PROD_KUBECONFIG" ]; then
     unset KUBECONFIG
@@ -326,11 +322,7 @@ alias reload='exec zsh -l'
 # Codex's native sleep inhibitor follows the turn lifecycle: active work keeps
 # macOS awake, while an open client waiting at the prompt does not.
 codex() {
-  if [[ "$OSTYPE" == darwin* ]]; then
-    command codex --enable prevent_idle_sleep "$@"
-  else
-    command codex "$@"
-  fi
+  command codex --enable prevent_idle_sleep "$@"
 }
 
 # Drop-in Docker CLI compatibility on top of Colima + nerdctl (containerd runtime)

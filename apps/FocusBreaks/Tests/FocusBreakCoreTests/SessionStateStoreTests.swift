@@ -43,21 +43,6 @@ struct SessionStateStoreTests {
         }
     }
 
-    @Test("requires an explicit resume or discard recovery decision")
-    func resolvesRecoveryExplicitly() {
-        let state = SessionCoordinatorState(
-            snapshot: SessionSnapshot(
-                sessionID: UUID(),
-                phase: .working,
-                revision: 1
-            )
-        )
-        let record = SessionStateRecord(localDay: "2026-07-20", coordinator: state)
-
-        #expect(SessionRecovery.resolve(record, decision: .resume) == state)
-        #expect(SessionRecovery.resolve(record, decision: .discard) == nil)
-    }
-
     @Test("preserves request deduplication across coordinator recovery")
     func preservesIdempotencyLedger() async throws {
         let original = SessionCoordinator()

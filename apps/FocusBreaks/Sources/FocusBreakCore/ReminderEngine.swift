@@ -67,7 +67,6 @@ public enum ReminderEngineError: Error, Equatable {
 public struct ReminderEngine: Sendable {
     private enum State: Sendable {
         case idle
-        case notified(BreakPresentation, escalationAt: Date, firstDismissalUsed: Bool)
         case overlay(BreakPresentation, firstDismissalUsed: Bool)
         case snoozed(BreakPresentation, escalationAt: Date)
     }
@@ -102,12 +101,6 @@ public struct ReminderEngine: Sendable {
 
     public mutating func advance(to now: Date) -> [ReminderEffect] {
         switch state {
-        case let .notified(presentation, escalationAt, firstDismissalUsed)
-            where now >= escalationAt:
-            let active = presentation.withDeadline(now.addingTimeInterval(presentation.duration))
-            state = .overlay(active, firstDismissalUsed: firstDismissalUsed)
-            return [.showOverlay(active)]
-
         case let .snoozed(presentation, escalationAt) where now >= escalationAt:
             let active = presentation.withDeadline(now.addingTimeInterval(presentation.duration))
             state = .overlay(active, firstDismissalUsed: true)
@@ -195,37 +188,5 @@ public struct ReminderEngine: Sendable {
             emergencyDismissLabel: "Emergency dismiss",
             accessibilitySummary: "\(title). \(guidance)"
         )
-    }
-}
-
-public struct OverlayDisplayChanges: Equatable, Sendable {
-    public let created: [String]
-    public let removed: [String]
-}
-
-public struct OverlayDisplayRegistry: Sendable {
-    public private(set) var activeDisplayIDs: [String] = []
-
-    public init() {}
-
-    public mutating func present(on displayIDs: [String]) -> OverlayDisplayChanges {
-        reconcile(with: displayIDs)
-    }
-
-    public mutating func reconcile(with displayIDs: [String]) -> OverlayDisplayChanges {
-        let previous = Set(activeDisplayIDs)
-        let current = Set(displayIDs)
-        let changes = OverlayDisplayChanges(
-            created: current.subtracting(previous).sorted(),
-            removed: previous.subtracting(current).sorted()
-        )
-        activeDisplayIDs = current.sorted()
-        return changes
-    }
-
-    public mutating func dismiss() -> OverlayDisplayChanges {
-        let changes = OverlayDisplayChanges(created: [], removed: activeDisplayIDs.sorted())
-        activeDisplayIDs = []
-        return changes
     }
 }

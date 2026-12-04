@@ -30,7 +30,6 @@ public final class DailyPreflightModel {
     public private(set) var preview: SchedulePreview?
     public private(set) var degradedWarning: String?
     public private(set) var notificationWarning: String?
-    public private(set) var calendarWritesEnabled = false
     public private(set) var availableTargetCalendars: [CalendarDescriptor] = []
     public private(set) var calendarWriteResult: CalendarWriteResult?
     public private(set) var confirmed = false
@@ -96,7 +95,6 @@ public final class DailyPreflightModel {
 
     public func generatePreview(localDay: String) async {
         confirmed = false
-        calendarWritesEnabled = false
         calendarWriteResult = nil
         errorMessage = nil
         notificationWarning = nil
@@ -154,10 +152,7 @@ public final class DailyPreflightModel {
         }
         let confirmedPlan = try DailySessionPlan(
             localDay: previewPlan.localDay,
-            intervals: previewPlan.intervals,
-            selectedCalendarIdentifier: selectedCalendarIdentifier,
-            calendarWritesConfirmed: selectedCalendarIdentifier != nil
-                && degradedWarning == nil
+            intervals: previewPlan.intervals
         )
         plan = confirmedPlan
         _ = try await sender.configure(confirmedPlan)
@@ -176,9 +171,7 @@ public final class DailyPreflightModel {
                 )
             )
             calendarWriteResult = result
-            if case .completed = result {
-                calendarWritesEnabled = true
-            } else {
+            if case .completed = result {} else {
                 degradedWarning = "Calendar writes did not complete. Local timers remain active; automatic retries are disabled."
             }
         }
@@ -211,7 +204,6 @@ public final class DailyPreflightModel {
         plan = nil
         preview = nil
         calendarWriteResult = nil
-        calendarWritesEnabled = false
         confirmed = false
         errorMessage = nil
     }

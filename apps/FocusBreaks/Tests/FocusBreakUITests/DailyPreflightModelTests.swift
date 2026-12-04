@@ -174,7 +174,6 @@ struct DailyPreflightModelTests {
 
         #expect(model.plan != nil)
         #expect(model.degradedWarning != nil)
-        #expect(model.calendarWritesEnabled == false)
     }
 
     @Test("surfaces denied notification authorization during preflight")

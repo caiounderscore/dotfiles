@@ -99,7 +99,7 @@ task-workspace() {
   local requested_branch parent contract_path repositories_json manifest_tmp agents_tmp
   local manifest_path agents_path invariant_checked_out
   local -a repositories repo_names common_dirs origins source_refs source_commits
-  local -a target_paths target_actions target_commits target_merge_bases problems created
+  local -a target_paths target_actions target_commits target_merge_bases problems created add_args
   local -a invariant_problems
   local -i index=1 inner=1
 
@@ -515,20 +515,13 @@ task-workspace() {
     source="${repositories[index]:A}"
     if [[ "${target_actions[index]}" == REUSE_WORKTREE ]]; then
       continue
-    elif [[ "${target_actions[index]}" == CREATE_BRANCH ]]; then
-      git -C "$source" worktree add -b "$target_branch" \
-        "${target_paths[index]}" "${source_commits[index]}" || {
-        echo "Task workspace creation failed after partial progress." >&2
-        for requested_branch in "${created[@]}"; do
-          echo "  created: $requested_branch" >&2
-        done
-        echo "  failed:  ${target_paths[index]}" >&2
-        echo "Caller directory was not changed; no automatic cleanup was performed." >&2
-        return 1
-      }
     else
-      git -C "$source" worktree add \
-        "${target_paths[index]}" "$target_branch" || {
+      if [[ "${target_actions[index]}" == CREATE_BRANCH ]]; then
+        add_args=(-b "$target_branch" "${target_paths[index]}" "${source_commits[index]}")
+      else
+        add_args=("${target_paths[index]}" "$target_branch")
+      fi
+      git -C "$source" worktree add "${add_args[@]}" || {
         echo "Task workspace creation failed after partial progress." >&2
         for requested_branch in "${created[@]}"; do
           echo "  created: $requested_branch" >&2
@@ -728,7 +721,6 @@ workspaces() {
   local -a repo_paths state
 
   for manifest in "$root"/**/.task-workspace.json(N); do
-    [[ "$manifest" == */.archive/* ]] && continue
     printf '%s\n' "${${manifest:h}#$root/}"
     repo_paths=("${(@f)$(jq -r '.repositories[].path' "$manifest")}")
     for repo_path in "${repo_paths[@]}"; do
@@ -823,10 +815,18 @@ task-workspace-archive() {
         mkdir -p -- "$archive/${repo_path:t}/${rel:h}" &&
           mv -- "$repo_path/$rel" "$archive/${repo_path:t}/$rel" || return 1
       done || { echo "task-workspace-archive: failed to keep ignored files of ${repo_path:t}" >&2; return 1; }
-    common_dir=$(git -C "$repo_path" rev-parse --path-format=absolute --git-common-dir) || return 1
-    git --git-dir="$common_dir" worktree remove "$repo_path" || return 1
+    {
+      common_dir=$(git -C "$repo_path" rev-parse --path-format=absolute --git-common-dir) &&
+        git --git-dir="$common_dir" worktree remove "$repo_path"
+    } || {
+      echo "task-workspace-archive: failed to remove ${repo_path}; its ignored files were already moved to $archive" >&2
+      return 1
+    }
   done
-  mv -- "$ws"/*(DN) "$archive"/ && rmdir -- "$ws" || return 1
+  mv -- "$ws"/*(DN) "$archive"/ && rmdir -- "$ws" || {
+    echo "task-workspace-archive: failed to finish moving $ws; the repositories' ignored files were already moved to $archive" >&2
+    return 1
+  }
   printf 'Archived %s to %s\n' "$ws" "$archive"
 }
 

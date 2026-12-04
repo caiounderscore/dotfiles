@@ -61,22 +61,3 @@ public struct SessionStateStore: Sendable {
         return record
     }
 }
-
-public enum SessionRecoveryDecision: Equatable, Sendable {
-    case resume
-    case discard
-}
-
-public enum SessionRecovery {
-    public static func resolve(
-        _ record: SessionStateRecord,
-        decision: SessionRecoveryDecision
-    ) -> SessionCoordinatorState? {
-        switch decision {
-        case .resume:
-            record.coordinator
-        case .discard:
-            nil
-        }
-    }
-}

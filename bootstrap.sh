@@ -21,9 +21,9 @@ fi
 brew bundle --file="$REPO_DIR/Brewfile"
 
 # 3. oh-my-zsh + the one custom plugin .zshrc loads (zsh-autosuggestions).
-#    Unattended: don't switch shell or launch zsh here.
+#    Unattended: don't switch shell or launch zsh here, and leave ~/.zshrc to Stow.
 if [ ! -d "$HOME/.oh-my-zsh" ]; then
-  RUNZSH=no CHSH=no sh -c \
+  RUNZSH=no CHSH=no KEEP_ZSHRC=yes sh -c \
     "$(curl -fsSL https://raw.githubusercontent.com/ohmyzsh/ohmyzsh/master/tools/install.sh)"
 fi
 ZSH_CUSTOM="${ZSH_CUSTOM:-$HOME/.oh-my-zsh/custom}"
@@ -39,8 +39,7 @@ stow --simulate --verbose=2 \
 stow --verbose=1 \
   --dir="$REPO_DIR" --target="$HOME" "${BASE_PACKAGES[@]}"
 
-# 5. Inventory/migrate the legacy skill root and language state, then preview
-#    and stow the neutral ai package plus the Claude, Codex, OpenClaude, and opencode adapters.
+# 5. Preview and stow the neutral ai package plus the Claude, Codex, OpenClaude, and opencode adapters.
 bash "$REPO_DIR/scripts/setup-ai.sh" --apply
 
 cat <<'EOF'
