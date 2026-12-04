@@ -505,6 +505,27 @@ test_setup_hooks_previews_then_merges_idempotently() {
   assert_eq '{broken' "$(<"$cl")" "the broken file is left as it was"
 }
 
+test_hooks_installer_refuses_a_folded_directory() {
+  reset_sim
+  local cl="$TEST_HOME/.claude/settings.json" cx="$TEST_HOME/.codex/hooks.json" repo="$TEST_ROOT_REAL/folded-claude" before_cl before_cx
+  mkdir -p "$repo" "$TEST_HOME/.codex"
+  printf '{"hooks":{}}\n' >"$repo/settings.json"
+  printf '{"hooks":{}}\n' >"$cx"
+  mkdir -p "$TEST_HOME/.claude"
+  mv "$TEST_HOME/.claude" "$TEST_ROOT_REAL/claude.real"
+  ln -s "$repo" "$TEST_HOME/.claude"
+  before_cl=$(shasum <"$repo/settings.json")
+  before_cx=$(shasum <"$cx")
+  run_in "$TEST_HOME" setup --hooks --apply
+  rm -f "$TEST_HOME/.claude"
+  mv "$TEST_ROOT_REAL/claude.real" "$TEST_HOME/.claude"
+  assert_eq 1 "$RC" "a symlinked .claude directory is refused"
+  assert_in "$ERR" "$TEST_HOME/.claude" "the message names the folded directory"
+  assert_eq "$before_cl" "$(shasum <"$repo/settings.json")" "the file behind the link is unchanged"
+  assert_eq "$before_cx" "$(shasum <"$cx")" "the other file is unchanged too"
+  assert_eq "" "$(ls -A "$repo" | grep -v '^settings.json$' || true)" "no backup or temporary file is written behind the link"
+}
+
 # ---------------------------------------------------------------- review fixes (ticket 03)
 
 # Confirmed time never overlaps other confirmed time or an uncertain window, never has end <= start, and never
@@ -1029,6 +1050,7 @@ run_test "setup --hooks previews, then merges only track's entries idempotently 
 run_test "review 9 overrides need test mode; the provider clock is real; the real-Mac default confirms nothing" test_review9_overrides_need_test_mode_and_the_provider_clock_is_real
 run_test "review 11 zsh hooks call only the installed binary" test_review11_zsh_hooks_call_only_the_installed_binary
 run_test "review 12 the installer validates both files first, keeps private backups and detects a changed file" test_review12_hook_installer_is_careful_with_files
+run_test "setup --hooks refuses a Stow-folded client directory and changes nothing" test_hooks_installer_refuses_a_folded_directory
 run_test "A09 a manual start between read and write is kept, the contested part is reviewed, the block lasts until resume" test_a09_manual_start_between_read_and_write_is_kept_and_blocks_until_resume
 run_test "A09 a lost POST response, a crash window and a refused POST each leave exactly one entry" test_a09_a_lost_response_never_duplicates_and_a_failed_post_is_resent
 run_test "A09 a lost response whose entry was moved is reviewed, not sent again" test_a09_a_lost_response_whose_entry_moved_is_reviewed_not_resent

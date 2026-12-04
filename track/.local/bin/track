@@ -1728,6 +1728,9 @@ def plan_hooks(path, source):
     """Reads and validates one client hooks file without changing anything."""
     if os.path.islink(path):
         raise Fail("%s is a symlink; edit the real file" % path)
+    folder = os.path.dirname(os.path.abspath(path))
+    if os.path.realpath(folder) != folder:  # a Stow-folded directory would put the edit and its backup in the repository
+        raise Fail("%s is a symlink (or sits behind one: %s); nothing was changed" % (folder, os.path.realpath(folder)))
     try:
         with open(path, "rb") as fh:
             raw = fh.read()
