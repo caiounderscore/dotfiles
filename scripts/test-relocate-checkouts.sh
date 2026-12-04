@@ -310,6 +310,25 @@ test_fix10_missing_workspaces_reported() {
   assert_not_contains "$out" "none found" "claims none found"
 }
 
+# 11: a source name with a double quote and a dollar sign must not break or inject into rollback.sh.
+test_fix11_rollback_script_quotes_paths_in_its_message() {
+  new_world "fix 11: rollback.sh survives special characters in the paths" fix11
+  local special="$HOME/projects"'/we"ird$X`id`' script out
+  SRC="$special"
+  make_repo "$SRC/app"
+  # A failing post-move status check keeps the record (a verified success deletes it).
+  printf '#!/usr/bin/env bash\nif [[ " $* " == *" status "* && "$*" == *"%s"* ]]; then exit 1; fi\n' "$DST" >"$WORLD/shim/git"
+  printf 'exec "%s" "$@"\n' "$REAL_GIT" >>"$WORLD/shim/git"
+  chmod +x "$WORLD/shim/git"
+  if tool --apply "$SRC" "$DST" >/dev/null 2>&1; then fail "verification should have failed"; fi
+  script=$(ls "$ROLLBACK_BASE"/rollback-*/rollback.sh 2>/dev/null | head -n 1) || true
+  [[ -f "$script" ]] || fail "rollback record missing"
+  "${TOOL_BASH:-bash}" -n "$script" || fail "rollback.sh does not parse"
+  mkdir -p -- "$SRC"
+  out=$("${TOOL_BASH:-bash}" "$script" 2>&1) && fail "rollback ran with the source present"
+  assert_contains "$out" "expected $DST to exist and $SRC to be absent" "message names the wrong paths"
+}
+
 tests=(
   test_preview_changes_nothing test_occupied_destination_aborts test_unsafe_arguments_refused
   test_apply_moves_and_preserves_state test_empty_destination_is_accepted
@@ -318,7 +337,7 @@ tests=(
   test_fix4_prunable_and_locked test_fix5_external_worktrees
   test_fix6_destination_appears_before_move test_fix7_fsmonitor_not_run
   test_fix8_paths_with_specials_and_sibling test_fix9_device_detection
-  test_fix10_missing_workspaces_reported
+  test_fix10_missing_workspaces_reported test_fix11_rollback_script_quotes_paths_in_its_message
 )
 failures=0
 for t in "${tests[@]}"; do

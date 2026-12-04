@@ -360,7 +360,7 @@ cp -- "$tmp/units" "$rb/units.txt"
 {
   printf '#!/usr/bin/env bash\n# Undo relocate-checkouts: move the tree back, then repair worktree links.\n'
   printf 'set -Eeuo pipefail\n'
-  printf '[[ -d %q && ! -e %q ]] || { echo "refusing: expected %s to exist and %s to be absent" >&2; exit 1; }\n' \
+  printf '[[ -d %q && ! -e %q ]] || { printf "refusing: expected %%s to exist and %%s to be absent\\n" %q %q >&2; exit 1; }\n' \
     "$dst" "$src" "$dst" "$src"
   printf 'mv -- %q %q\n' "$dst" "$src"
   k=0
