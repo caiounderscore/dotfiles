@@ -1292,6 +1292,98 @@ test_an_unreachable_provider_on_an_empty_explicit_sync_is_reported_and_not_remem
   assert_eq null "$(state_q '.access // null')" "still nothing recorded"
 }
 
+# manual_entry PROJECT START [STOP]: an entry made elsewhere; without STOP it is a running timer.
+manual_entry() { sim __manual "$(jq -nc --argjson p "$1" --arg a "$2" --arg b "${3:-}" '{project_id: $p, start: $a, stop: ($b | if . == "" then null else . end)}')"; }
+overlap_token() { grep -o -- '--confirm-overlap [0-9a-f]*' "$ERR" | head -1 | cut -d' ' -f2 || true; }
+ADD_9H=(add --start 2026-12-03T09:00:00-03:00 --stop 2026-12-03T10:00:00-03:00)
+
+test_ticket21_add_over_an_occupied_period_warns_and_posts_once_when_confirmed() {
+  reset_sim
+  write_config true
+  manual_entry 25 2026-12-03T12:15:00Z 2026-12-03T12:45:00Z
+  run_in "$P/pradera" "${ADD_9H[@]}"
+  [[ $RC -ne 0 ]] || fail "an overlap without confirmation must fail"
+  assert_in "$ERR" "30m" "the warning shows the minutes in common"
+  assert_in "$ERR" "project 25" "the warning identifies the entry"
+  assert_eq 0 "$(mutations)" "no POST without confirmation"
+  local token
+  token=$(overlap_token)
+  [[ -n "$token" ]] || fail "the warning must offer the confirmation"
+  run_in "$P/pradera" "${ADD_9H[@]}" --confirm-overlap deadbeef
+  [[ $RC -ne 0 ]] || fail "a wrong confirmation must fail"
+  assert_eq 0 "$(mutations)" "no POST on a wrong confirmation"
+  run_in "$P/pradera" "${ADD_9H[@]}" --confirm-overlap "$token"
+  assert_eq 0 "$RC" "the confirmed overlap is added"
+  assert_eq 1 "$(count_req POST)" "exactly one POST"
+  assert_eq 3600 "$(jq -s '[.[] | select(.method == "POST")][0].body.duration' "$REQUEST_LOG")" "the requested 3600 seconds"
+  assert_eq 2 "$(sim_entries | jq length)" "the earlier entry is kept"
+  run_in "$P/pradera" "${ADD_9H[@]}" --confirm-overlap "$token"
+  run_in "$P/pradera" "${ADD_9H[@]}"
+  assert_eq 1 "$(count_req POST)" "repeating the request posts nothing more"
+}
+
+test_ticket21_an_entry_that_began_before_the_old_margin_is_a_conflict() {
+  reset_sim
+  write_config true
+  manual_entry 25 2026-12-02T01:00:00Z 2026-12-03T12:15:00Z
+  run_in "$P/pradera" "${ADD_9H[@]}"
+  [[ $RC -ne 0 ]] || fail "the long entry must conflict"
+  assert_in "$ERR" "15m" "the warning shows the 15 minutes in common"
+  assert_eq 0 "$(mutations)" "no POST without confirmation"
+}
+
+test_ticket21_a_running_timer_conflicts_and_a_changed_conflict_set_is_presented_again() {
+  reset_sim
+  write_config true
+  manual_entry 25 2026-11-20T00:00:00Z
+  sim __edit '{"id":1,"workspace_id":2000}'
+  run_in "$P/pradera" "${ADD_9H[@]}"
+  assert_in "$ERR" "60m" "the timer covers the whole hour"
+  local first second
+  first=$(overlap_token)
+  manual_entry 25 2026-12-03T12:10:00Z 2026-12-03T12:20:00Z
+  run_in "$P/pradera" "${ADD_9H[@]}" --confirm-overlap "$first"
+  [[ $RC -ne 0 ]] || fail "a changed conflict set must not be confirmed"
+  assert_eq 0 "$(mutations)" "no POST before the updated conflict is confirmed"
+  second=$(overlap_token)
+  [[ -n "$second" && "$second" != "$first" ]] || fail "the updated conflict is presented with its own confirmation"
+  run_in "$P/pradera" "${ADD_9H[@]}" --confirm-overlap "$second"
+  assert_eq 1 "$(count_req POST)" "one POST after the updated confirmation"
+  assert_eq '[1,"2026-11-20T00:00:00Z",null]' "$(sim_entries | jq -c '.[0] | [.id, .start, .stop]')" "the running timer is untouched"
+}
+
+test_ticket21_touching_entries_are_free_and_unreadable_history_or_observation_never_post() {
+  reset_sim
+  write_config true
+  manual_entry 25 2026-12-03T11:00:00Z 2026-12-03T12:00:00Z
+  manual_entry 25 2026-12-03T13:00:00Z 2026-12-03T14:00:00Z
+  run_in "$P/pradera" "${ADD_9H[@]}"
+  assert_eq 0 "$RC" "09:00-10:00 is free between entries that only touch it"
+  assert_eq 1 "$(count_req POST)" "one creation"
+  assert_not_in "$ERR" "confirm-overlap" "no conflict warning"
+  reset_sim
+  sim "__fail?code=500&n=1&methods=GET"
+  run_in "$P/pradera" "${ADD_9H[@]}" --confirm-overlap deadbeef
+  [[ $RC -ne 0 ]] || fail "an unreadable current timer must fail"
+  assert_eq 0 "$(mutations)" "no POST when the timer cannot be read"
+  reset_sim
+  local i
+  for i in $(seq 1000); do manual_entry 25 2026-12-03T11:00:00Z 2026-12-03T11:30:00Z; done
+  run_in "$P/pradera" "${ADD_9H[@]}" --confirm-overlap deadbeef
+  [[ $RC -ne 0 ]] || fail "the 1000-entry ceiling must fail"
+  assert_eq 0 "$(mutations)" "no POST at the ceiling"
+  reset_sim
+  write_config false
+  manual_entry 25 2026-12-03T12:15:00Z 2026-12-03T12:45:00Z
+  run_in "$P/pradera" "${ADD_9H[@]}"
+  local token
+  token=$(overlap_token)
+  run_in "$P/pradera" "${ADD_9H[@]}" --confirm-overlap "$token"
+  assert_eq 0 "$RC" "a confirmed overlap in observation is a preview"
+  assert_in "$OUT" "observation: would send POST" "only the local preview"
+  assert_eq 0 "$(mutations)" "observation sends nothing"
+}
+
 test_no_automatic_put_or_delete_in_the_whole_suite() {
   [[ ! -s "$REQUEST_LOG.putdel" ]] || fail "automation sent a PUT or DELETE: $(<"$REQUEST_LOG.putdel")"
 }
@@ -1346,6 +1438,10 @@ run_test "ticket 10 a manual timer closes the local interval at the last proven 
 run_test "ticket 10 a failed read keeps the block and a quota wait makes no request" test_a_manual_block_survives_a_failed_read_and_a_quota_wait_costs_no_request
 run_test "ticket 10 an unconfirmed start of our own is not a manual timer" test_an_unconfirmed_start_of_our_own_is_never_taken_for_a_manual_timer
 run_test "ticket 10 an unreachable provider on an empty explicit sync is reported, not remembered" test_an_unreachable_provider_on_an_empty_explicit_sync_is_reported_and_not_remembered
+run_test "ticket 21 add over an occupied period warns, and one confirmed request posts once" test_ticket21_add_over_an_occupied_period_warns_and_posts_once_when_confirmed
+run_test "ticket 21 an entry that began before the old margin is a conflict" test_ticket21_an_entry_that_began_before_the_old_margin_is_a_conflict
+run_test "ticket 21 a running timer conflicts and a changed conflict set is presented again" test_ticket21_a_running_timer_conflicts_and_a_changed_conflict_set_is_presented_again
+run_test "ticket 21 touching entries are free; unreadable history and observation never post" test_ticket21_touching_entries_are_free_and_unreadable_history_or_observation_never_post
 run_test "no automatic PUT or DELETE anywhere in the suite" test_no_automatic_put_or_delete_in_the_whole_suite
 
 printf '1..%s\n' "$TEST_NUMBER"

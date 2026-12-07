@@ -2031,12 +2031,24 @@ def cmd_add(cfg, args):
         raise Fail("stop must be after start, in whole seconds")
     if stop > provider_now():
         raise Fail("stop is in the future")
-    day = timedelta(days=1)
-    for e in prov.entries_window(start - day, stop + day):
+    world, _ = read_world(prov, start, stop)  # a failed read or the 1,000-entry ceiling raises: nothing is sent
+    for e in world:
         if (e.get("project_id") == entry["project_id"] and e.get("stop")
-                and parse_time(e["start"]) == start and parse_time(e["stop"]) == stop):
+                and span(e) == (start, stop)):
             print("entry already exists; nothing to do")
             return 0
+    taken = [(e, *span(e)) for e in world if span(e)[0] < stop and span(e)[1] > start]
+    if taken:
+        # The confirmation names the requested bounds and exactly these entries: any other conflict set asks again.
+        token = hashlib.sha256(("%s|%s|%s|%s" % (entry["project_id"], utc(start), utc(stop), sorted(
+            (e.get("id"), utc(a), "" if b == FAR else utc(b)) for e, a, b in taken))).encode()).hexdigest()[:16]
+        if args.confirm_overlap != token:
+            for e, a, b in taken:
+                print("track: entry %s (project %s) %s-%s overlaps %dm" % (
+                    e.get("id"), e.get("project_id"), local_time(cfg, utc(a)), "running" if b == FAR else local_time(cfg, utc(b)),
+                    (min(b, stop) - max(a, start)).total_seconds() // 60), file=sys.stderr)
+            raise Fail("the requested time is already taken; nothing was sent. To add it anyway: "
+                       "rerun with --confirm-overlap %s" % token)
     check_project(cfg, prov, entry)
     body = new_entry(cfg, entry, start=utc(start), stop=utc(stop), duration=seconds)
     if send(cfg, prov, "POST", "/workspaces/%s/time_entries" % cfg["workspace_id"], body):
@@ -2510,6 +2522,7 @@ def main(argv):
         if name == "add":
             p.add_argument("--start", required=True)
             p.add_argument("--stop", required=True)
+            p.add_argument("--confirm-overlap", metavar="TOKEN")
         p.set_defaults(fn=fn)
     rp = sub.add_parser("report")
     rp.add_argument("kind", choices=["espelho", "interno", "bladecp"])
