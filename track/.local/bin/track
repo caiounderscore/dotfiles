@@ -1369,10 +1369,21 @@ def find_closed(state, iid):
     return next(c for c in state["activity"]["closed"] if c.get("iid") == iid)
 
 
-def to_review(state, item, start, end, why):
+def to_review(state, item, start, end, why, keep_op=False):
     state["activity"]["closed"].remove(item)
     window(state["activity"], start, end, why, item["project_id"])
-    (state.get("ops") or {}).pop(item.get("iid"), None)
+    if not keep_op:  # an unanswered attempt keeps its record: confirming the window must not send a second POST
+        (state.get("ops") or {}).pop(item.get("iid"), None)
+
+
+def adopt(state, iid, op, eid):
+    """The entry of an unanswered attempt turned up after its interval went to review: back to published."""
+    act = state["activity"]
+    act["uncertain"] = [w for w in act.get("uncertain", []) if (w["project_id"], w["start"], w["end"]) !=
+                        (op["project_id"], op["start"], op["stop"])]
+    act.setdefault("closed", []).append({"project_id": op["project_id"], "start": op["start"], "end": op["stop"],
+                                         "reason": "review", "iid": iid})
+    mark_sent(state, iid, eid)
 
 
 def split(state, iid, free, lost, manual):
@@ -1424,7 +1435,10 @@ def reconcile_cycle(cfg, prov, ctx):
     pending = sorted((c for c in items if "sent" not in c), key=lambda c: c["start"])
     window_h = timedelta(hours=knob(cfg, "sync_recheck_hours", 24, 1, 720))
     recheck = [c for c in items if "sent" in c and sent_time(c) >= t - window_h]
-    if not (pending or recheck):
+    # shortcut: an unanswered attempt with no entry stays until one shows up, never timed out; add an expiry if it piles up
+    orphans = {i: o for i, o in (state.get("ops") or {}).items()
+               if o.get("uncertain") and i not in {c.get("iid") or iid_of(c) for c in items}}
+    if not (pending or recheck or orphans):
         if ctx.get("explicit"):  # an explicit sync still looks for a timer started elsewhere
             try:  # one attempt: an unreachable provider is reported, never remembered as a sync failure
                 cur = prov.current()
@@ -1436,7 +1450,8 @@ def reconcile_cycle(cfg, prov, ctx):
             ctx["reached"] = True
         return
     subjects = pending + recheck
-    world, cur = read_world(prov, min(at(c["start"]) for c in subjects), max(at(c["end"]) for c in subjects))
+    bounds = [(at(c["start"]), at(c["end"])) for c in subjects] + [(at(o["start"]), at(o["stop"])) for o in orphans.values()]
+    world, cur = read_world(prov, min(b[0] for b in bounds), max(b[1] for b in bounds))
     ctx["reached"] = True
     ids, by_id = known_ids(state), {e["id"]: e for e in world if e.get("id") is not None}
     changes, blocked = [], False
@@ -1466,19 +1481,27 @@ def reconcile_cycle(cfg, prov, ctx):
         changes.append(lambda st, iid=s["iid"], why=why, spans=spans: flag(st, iid, why, spans))
         blocked = True
 
+    def lookup(op):  # an earlier attempt may have written the entry even though its answer never arrived
+        want = (at(op["start"]), at(op["stop"]))
+        return next((e for e in world if e.get("id") not in ids and e.get("id") is not None
+                     and e.get("project_id") == op["project_id"] and e.get("created_with", CREATED_WITH) == CREATED_WITH
+                     and span(e) == want), None)
+
+    for iid, op in orphans.items():  # its interval is in review: the entry, once visible, settles the attempt
+        found = lookup(op)
+        if found:
+            ids.add(found["id"])
+            changes.append(lambda st, iid=iid, op=op, eid=found["id"]: adopt(st, iid, op, eid))
+            print("sync: found the entry of an unanswered request; not sent again")
+
     todo = []
     for it in pending:
         iid, a, b = it["iid"], at(it["start"]), at(it["end"])
         op = (state.get("ops") or {}).get(iid)
-        found = None
-        if op:  # an earlier attempt may have written the entry even though its answer never arrived
-            want = (at(op["start"]), at(op["stop"]))
-            found = next((e for e in world if e.get("id") not in ids and e.get("id") is not None
-                          and e.get("project_id") == op["project_id"] and e.get("created_with", CREATED_WITH) == CREATED_WITH
-                          and span(e) == want), None)
+        found = lookup(op) if op else None
         if not found and op and op.get("uncertain"):  # no answer was seen and the exact entry is gone: never POST again
             changes.append(lambda st, it=it: to_review(st, find_closed(st, it["iid"]), it["start"], it["end"],
-                                                       "publish unconfirmed (no answer, entry not found); check Toggl"))
+                                                       "publish unconfirmed (no answer, entry not found); check Toggl", True))
             print("sync: an unanswered request left no matching entry; the interval goes to review, check Toggl")
             continue
         if found:
@@ -1719,6 +1742,8 @@ def cmd_review(cfg, args):
             item["iid"] = iid_of(item)
             act.setdefault("closed", []).append(item)
         act["uncertain"].remove(win)
+        if args.discard and win.get("contested"):  # the published entry stays out of the totals while the overlap lasts
+            state.setdefault("discarded", []).append({"sent": win["sent"], "contested": win["contested"]})
         state.setdefault("reviewed", {})[args.id] = {
             "decision": [[e["project_id"], utc(a), utc(b)] for e, a, b in parts],
             "window": {"start": win["start"], "end": win["end"]}, "at": utc(now())}
@@ -2142,10 +2167,23 @@ def rate_for(cfg, client_id, modality, day):
         return None
 
 
-def held_spans(state):
-    """{published entry id: contested spans} of the review windows that keep one: that time is not yet confirmed."""
-    return {w["sent"]: [(at(x), at(y)) for x, y in w["contested"]]
-            for w in (state.get("activity") or {}).get("uncertain", []) if w.get("sent") is not None and w.get("contested")}
+def held_spans(state, entries=()):
+    """{published entry id: contested spans} of the review windows that keep one: that time is not yet confirmed.
+    A discarded window keeps its spans (state["discarded"]) for as long as another entry in `entries` still overlaps them."""
+    spans = {w["sent"]: [(at(x), at(y)) for x, y in w["contested"]]
+             for w in (state.get("activity") or {}).get("uncertain", []) if w.get("sent") is not None and w.get("contested")}
+    for w in state.get("discarded") or []:  # shortcut: never purged, an entry per discard; prune if the list ever grows
+        for x, y in w["contested"]:
+            a, b = at(x), at(y)
+            for e in entries:
+                try:
+                    c, d = span(e)
+                except Fail:
+                    continue
+                if e.get("id") != w["sent"] and c < b and d > a:
+                    spans.setdefault(w["sent"], []).append((a, b))
+                    break
+    return spans
 
 
 def cmd_report(cfg, args):
@@ -2168,7 +2206,7 @@ def cmd_report(cfg, args):
     filtered = bool(args.client or args.project)
     segs, opens, held, skipped, outside = [], [], [], 0, [0, 0]
     try:
-        spans = held_spans(load_state())
+        spans = held_spans(load_state(), [e for e in entries if not e.get("server_deleted_at")])
     except Fail as err:
         spans = {}
         problems.append("local state unreadable, contested time may be counted (%s)" % err)
@@ -2339,7 +2377,6 @@ def cmd_allowance(cfg, args):
     with state_lock():
         state = load_state()
         run_events(cfg, state, final=(t, None))
-        spans = held_spans(state)
         act = state.get("activity") or {}
         for c in act.get("closed", []) + ([dict(act["interval"], end=act["interval"]["last"])] if act.get("interval") else []):
             lo, hi = max(at(c["start"]), p_start), min(at(c["end"]), p_end)
@@ -2354,6 +2391,7 @@ def cmd_allowance(cfg, args):
                 entries.append(cur)
         except Fail as err:
             problems.append("current timer unavailable (%s)" % err)
+        spans = held_spans(state, [e for e in entries if not e.get("server_deleted_at")])
         for e in entries:
             if e.get("server_deleted_at") or e.get("project_id") not in mine:
                 continue

@@ -128,7 +128,7 @@ entries, nxt = [], [1]
 st = {}
 
 def reset():
-    st.update(delay=0.0, drop=False, failpost=False, fail=None, inject=None, postlag=0.0)
+    st.update(delay=0.0, drop=False, failpost=False, fail=None, inject=None, postlag=0.0, hide=set())
 reset()
 
 def now():
@@ -157,6 +157,9 @@ class H(BaseHTTPRequestHandler):
             st["fail"] = None if q["code"][0] == "off" else dict(code=int(q["code"][0]), n=int(q.get("n", ["-1"])[0]),
                                                                  reset=q.get("reset", ["60"])[0],
                                                                  methods=set(filter(None, q.get("methods", [""])[0].split(","))))
+        elif path == "/__hide": st["hide"].add(int(q["id"][0]))  # the entry exists but no read lists it yet
+        elif path == "/__unhide": st["hide"].clear()
+        elif path == "/__nextid": nxt[0] = int(q["n"][0])
         elif path == "/__inject": st["inject"] = body  # a manual running timer appears right after the next entries listing
         elif path == "/__manual":
             start = body.get("start") or now()
@@ -165,7 +168,8 @@ class H(BaseHTTPRequestHandler):
             if body.get("nocw"): del e["created_with"]  # a read that omits created_with
             if not body.get("noid"): e["id"] = nxt[0]; nxt[0] += 1
             entries.append(e)
-        elif path == "/__edit":  # a correction made at the provider
+        elif path == "/__edit":  # a correction made at the provider, logged apart: the request log holds only the CLI's calls
+            with open(LOG + ".person", "a") as fh: fh.write(json.dumps(body) + "\n")
             for e in entries:
                 if e["id"] == body["id"]: e.update(body)
         elif path == "/__entries": return self.reply(200, entries)
@@ -190,10 +194,10 @@ class H(BaseHTTPRequestHandler):
         if p == f"/workspaces/{WID}/projects": return self.reply(200, PROJECTS)
         if p == "/me/time_entries/current":
             time.sleep(st["delay"])
-            return self.reply(200, next((e for e in entries if e["stop"] is None), None))
+            return self.reply(200, next((e for e in entries if e["stop"] is None and e.get("id") not in st["hide"]), None))
         if p == "/me" and method == "GET": return self.reply(200, dict(id=7, default_workspace_id=WID, beginning_of_week=1))
         if p == "/me/time_entries" and method == "GET":
-            rows = entries
+            rows = [e for e in entries if e.get("id") not in st["hide"]]
             if "start_date" in q:  # selected by start, like the provider
                 rows = [e for e in rows if q["start_date"][0] <= e["start"] <= q["end_date"][0]]
             self.reply(200, rows)
@@ -286,7 +290,7 @@ mutations() { jq -s '[.[] | select(.method != "GET")] | length' "$REQUEST_LOG"; 
 sim_entries() { curl -fsS "$SIM_URL/__entries"; }
 count_req() { jq -s --arg m "$1" '[.[] | select(.method == $m)] | length' "$REQUEST_LOG"; }
 write_state() { mkdir -p -- "$(dirname -- "$STATE_FILE")"; chmod 700 "$(dirname -- "$STATE_FILE")"; printf '%s\n' "$1" >"$STATE_FILE"; }
-reset_sim() { sim __reset; : >"$REQUEST_LOG"; rm -f "$STATE_FILE"; }
+reset_sim() { sim __reset; : >"$REQUEST_LOG"; rm -f "$STATE_FILE" "$REQUEST_LOG.person"; }
 
 # ---------------------------------------------------------------- fixtures
 
@@ -1396,6 +1400,101 @@ test_ticket21_touching_entries_are_free_and_unreadable_history_or_observation_ne
   assert_eq 0 "$(mutations)" "observation sends nothing"
 }
 
+# ---------------------------------------------------------------- publication evidence (ticket 23)
+
+# review_id_q: the id of the first pending window, as `track review` prints it.
+review_id_q() {
+  state_q '.activity.uncertain[0] | "w|\(.project_id)|\(.start)|\(.end)"' | tr -d '"' | tr -d '\n' | shasum -a 256 | cut -c1-16
+}
+
+test_ticket23_a_post_without_an_answer_keeps_its_identity_through_a_review() {
+  reset_sim
+  sync_config true
+  jq '.sync_attempts = 1' "$CONFIG_FILE" >"$CONFIG_FILE.new" && mv "$CONFIG_FILE.new" "$CONFIG_FILE"
+  closed_state 22 2026-12-03T12:00:00Z 2026-12-03T12:30:00Z
+  sim "__nextid?n=41"
+  sim __drop              # the server stores entry 41, the answer is lost
+  sim "__hide?id=41"      # and no read lists it yet
+  sync_at 09:31:00
+  assert_eq 1 "$RC" "one attempt, no answer"
+  sync_at 09:33:00        # a new process: nothing found, the unanswered attempt cannot be called a failure
+  assert_eq 1 "$(count_req POST)" "no second POST"
+  assert_eq 1 "$(state_q '.activity.uncertain | length')" "the window is in review"
+  local id
+  id=$(review_id_q)
+  TRACK_NOW_T="$(tstamp 09:35:00)" run_in "$P/pradera" review "$id" --confirm "Data Consulting"
+  assert_eq 1 "$(count_req POST)" "confirming the window cannot send a second POST while the attempt is uncertain"
+  run_in "$P/pradera" review
+  assert_in "$OUT" "publish unconfirmed" "review exposes the uncertainty"
+  assert_eq 1 "$(state_q '.ops | length')" "the attempt keeps its identity"
+  TRACK_NOW_T="$(tstamp 09:36:00)" run_in "$P/pradera" review "$id" --confirm "Data Consulting"
+  assert_eq 1 "$(count_req POST)" "a second confirmation sends nothing either"
+
+  sim __unhide
+  sync_at 09:40:00
+  assert_eq 0 "$RC" "the entry is visible"
+  assert_eq '[[22,"2026-12-03T12:00:00Z","2026-12-03T12:30:00Z",1800]]' "$(track_entries)" "one entry of 1800 seconds"
+  assert_eq 1 "$(sim_entries | jq '[.[] | select(.id == 41)] | length')" "it is entry 41"
+  assert_eq '{}' "$(state_q '.ops // {}')" "the attempt is reconciled"
+  assert_eq '[]' "$(uncertain_q)" "nothing is left in review"
+  assert_eq 1 "$(count_req POST)" "still one POST"
+
+  # Control: a 429 before the write is provably absent, so the retry goes out.
+  reset_sim
+  sync_config true
+  closed_state 22 2026-12-03T12:00:00Z 2026-12-03T12:30:00Z
+  sim __failpost
+  sync_at 09:31:00
+  assert_eq 2 "$(count_req POST)" "the refused POST and its retry"
+  assert_eq 1 "$(sim_entries | jq length)" "one entry"
+}
+
+# confirmed_totals NOW DURATION MONEY WHEN: the mirror, the internal report and the allowance of Oakteam agree.
+confirmed_totals() {
+  TRACK_NOW_T="$(tstamp "$1")" run_in "$P/pradera" report espelho --client Oakteam --day 2026-12-03
+  assert_in "$OUT" "Total: $2" "$4: the mirror"
+  TRACK_NOW_T="$(tstamp "$1")" run_in "$P/pradera" report interno --client Oakteam --day 2026-12-03
+  assert_in "$OUT" "Honorários confirmados: $3" "$4: the internal report"
+  TRACK_NOW_T="$(tstamp "$1")" run_in "$P/pradera" allowance --client Oakteam --month 2026-12
+  assert_in "$OUT" "Consumido (confirmado): $2" "$4: the allowance"
+}
+
+# overlap_discarded: Oakteam, remote at R$ 120/h with an allowance; the automatic 09:00-09:30 is published and
+# audited against a phone entry of 09:20-09:40, then the review is discarded.
+overlap_discarded() {
+  reset_sim
+  sync_config true
+  jq '.rates = [{client_id: 11, modality: "remote", hourly: 120}] | .allowances = [{client_id: 11, hours: 10, thresholds: [100]}]' \
+    "$CONFIG_FILE" >"$CONFIG_FILE.new" && mv "$CONFIG_FILE.new" "$CONFIG_FILE"
+  closed_state 21 2026-12-03T12:00:00Z 2026-12-03T12:30:00Z
+  sync_at 09:31:00
+  sim __manual '{"project_id":21,"start":"2026-12-03T12:20:00Z","stop":"2026-12-03T12:40:00Z","tags":["remote"]}'
+  sync_at 09:45:00
+  assert_eq 1 "$(state_q '.activity.uncertain | length')" "the overlap is in review"
+  confirmed_totals 09:46:00 "0h40m00s" 'R$ 80,00' "before the decision"
+  TRACK_NOW_T="$(tstamp 09:50:00)" run_in "$P/pradera" review "$(review_id_q)" --discard
+  assert_eq 0 "$RC" "discard"
+  confirmed_totals 09:51:00 "0h40m00s" 'R$ 80,00' "after the discard"
+}
+
+test_ticket23_a_discarded_overlap_stays_out_of_the_totals_after_a_restart_and_the_recheck_window() {
+  overlap_discarded
+  TRACK_NOW_T="2026-12-05T10:00:00-03:00" run_in "$P/pradera" sync  # past the 24 h re-check window
+  confirmed_totals 2026-12-05T10:01:00-03:00 "0h40m00s" 'R$ 80,00' "past the re-check window"
+  assert_eq '[[1,"2026-12-03T12:00:00Z","2026-12-03T12:30:00Z"],[2,"2026-12-03T12:20:00Z","2026-12-03T12:40:00Z"]]' \
+    "$(sim_entries | jq -c '[.[] | [.id, .start, .stop]]')" "both remote entries keep their IDs and times"
+  assert_eq 1 "$(count_req POST)" "the CLI posted once"
+}
+
+test_ticket23_correcting_the_automatic_entry_does_not_discount_twice() {
+  overlap_discarded
+  sim __edit '{"id":1,"stop":"2026-12-03T12:20:00Z","duration":1200}'  # the person ends it at 09:20
+  confirmed_totals 10:00:00 "0h40m00s" 'R$ 80,00' "after the correction"
+  assert_eq 1 "$(wc -l <"$REQUEST_LOG.person" | tr -d ' ')" "the log records the person's edit"
+  assert_eq 000 "$(count_req PUT)$(count_req PATCH)$(count_req DELETE)" "the CLI never changed a published entry"
+  assert_eq 1 "$(count_req POST)" "the CLI posted once"
+}
+
 test_no_automatic_put_or_delete_in_the_whole_suite() {
   [[ ! -s "$REQUEST_LOG.putdel" ]] || fail "automation sent a PUT or DELETE: $(<"$REQUEST_LOG.putdel")"
 }
@@ -1455,6 +1554,9 @@ run_test "ticket 21 an entry that began before the old margin is a conflict" tes
 run_test "ticket 21 a running timer conflicts and a changed conflict set is presented again" test_ticket21_a_running_timer_conflicts_and_a_changed_conflict_set_is_presented_again
 run_test "ticket 21 a running timer without an id still gets a normal warning" test_ticket21_a_running_timer_without_an_id_still_gets_a_normal_warning
 run_test "ticket 21 touching entries are free; unreadable history and observation never post" test_ticket21_touching_entries_are_free_and_unreadable_history_or_observation_never_post
+run_test "ticket 23 a POST without an answer keeps its identity through a review; a 429 before the write still retries" test_ticket23_a_post_without_an_answer_keeps_its_identity_through_a_review
+run_test "ticket 23 a discarded overlap stays out of the totals after a restart and the re-check window" test_ticket23_a_discarded_overlap_stays_out_of_the_totals_after_a_restart_and_the_recheck_window
+run_test "ticket 23 correcting the automatic entry does not discount twice" test_ticket23_correcting_the_automatic_entry_does_not_discount_twice
 run_test "no automatic PUT or DELETE anywhere in the suite" test_no_automatic_put_or_delete_in_the_whole_suite
 
 printf '1..%s\n' "$TEST_NUMBER"
