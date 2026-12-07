@@ -1387,8 +1387,20 @@ def to_review(state, item, start, end, why, keep_op=False):
 
 
 def uncertain_ops(state, a, b):
-    """Unanswered POST attempts whose interval crosses [a, b): the entry may exist even though nothing lists it yet."""
-    return [o for o in (state.get("ops") or {}).values() if o.get("uncertain") and at(o["start"]) < b and at(o["stop"]) > a]
+    """The sync's unanswered POST attempts whose interval crosses [a, b): the entry may exist even though nothing lists
+    it yet. A manual add's record is apart: `track add` shows it as a conflict and asks again."""
+    return [o for o in (state.get("ops") or {}).values()
+            if o.get("uncertain") and o.get("origin") != "add" and at(o["start"]) < b and at(o["stop"]) > a]
+
+
+def expire_adds(cfg, state):
+    """Drops the unanswered records of manual adds older than the re-check window; True when it changed `state`."""
+    old = provider_now() - timedelta(hours=knob(cfg, "sync_recheck_hours", 24, 1, 720))
+    gone = [k for k, o in (state.get("ops") or {}).items() if o.get("origin") == "add" and o.get("sent_at") and at(o["sent_at"]) < old]
+    for k in gone:
+        del state["ops"][k]
+        print("sync: pedido do add sem resposta expirou; confira no Toggl")
+    return bool(gone)
 
 
 def adopt(state, iid, op, eid):
@@ -1454,7 +1466,8 @@ def reconcile_cycle(cfg, prov, ctx):
     pending = sorted((c for c in items if "sent" not in c), key=lambda c: c["start"])
     window_h = timedelta(hours=knob(cfg, "sync_recheck_hours", 24, 1, 720))
     recheck = [c for c in items if "sent" in c and sent_time(c) >= t - window_h]
-    # shortcut: an unanswered attempt with no entry stays until one shows up, never timed out; add an expiry past 20 attempts
+    # shortcut: an unanswered attempt of the sync with no entry stays until one shows up, never timed out (a manual add's
+    # record expires after sync_recheck_hours, in sync_cycle); add an expiry past 20 attempts
     orphans = {i: o for i, o in (state.get("ops") or {}).items()
                if o.get("uncertain") and i not in {c.get("iid") or iid_of(c) for c in items}}
     if not (pending or recheck or orphans):
@@ -1521,6 +1534,8 @@ def reconcile_cycle(cfg, prov, ctx):
             raise
         except Fail as err:  # one unreadable attempt never holds back the normal pending; it is tried again next time
             print("sync: the entry of an unanswered request could not be read (%s); tried again next sync" % clean(err))
+            if isinstance(err, Transient):  # the cycle still ends as a network failure (sync_cycle), never as a success
+                ctx["orphan_fail"] = err
             continue
         found = lookup(op, rows)
         ctx["reached"] = True
@@ -1625,6 +1640,7 @@ def sync_cycle(cfg, args):
                 act["closed"].remove(c)
             elif "sent" not in c and c["project_id"] not in mapped:  # no project to publish to: review once, no requests
                 to_review(state, c, c["start"], c["end"], "project not in the map")
+        expire_adds(cfg, state)
         for k, v in list((state.get("reviewed") or {}).items()):  # a repeat after the re-check window finds nothing to change
             if at(v["at"]) < t - window_h:
                 del state["reviewed"][k]
@@ -1643,7 +1659,10 @@ def sync_cycle(cfg, args):
     spacing, failures = knob(cfg, "sync_spacing_seconds", 5, 0, 600), 0
     while True:
         try:
+            ctx.pop("orphan_fail", None)
             reconcile_cycle(cfg, prov, ctx)
+            if "orphan_fail" in ctx:  # the pending went out first; now the unreadable attempt fails the cycle
+                raise ctx["orphan_fail"]
             break
         except Transient as err:
             failures += 1
@@ -2110,7 +2129,9 @@ def cmd_add(cfg, args):
     if stop > provider_now():
         raise Fail("stop is in the future")
     state = load_state()
-    if any(o.get("origin") != "add" for o in uncertain_ops(state, start, stop)):  # the sync's attempts are never overridden
+    if expire_adds(cfg, state):  # the command holds the state lock (see main), so `state` is current and is saved directly
+        save_state(state)
+    if uncertain_ops(state, start, stop):  # the sync's attempts are never overridden
         raise Fail("an unanswered request of this period may already be in Toggl; nothing was sent. Check Toggl first")
     check_project(cfg, prov, entry)  # before the world read: the read-to-POST window stays short
     # shortcut: read_world looks back LOOKBACK (7 days), so a closed entry started earlier that ends inside the window is not seen;
@@ -2121,7 +2142,7 @@ def cmd_add(cfg, args):
     listed = [k for k, o in adds.items() if any(
         e.get("project_id") == o["project_id"] and e.get("created_with", CREATED_WITH) == CREATED_WITH
         and span(e) == (at(o["start"]), at(o["stop"])) for e in world)]
-    if listed:  # the command holds the state lock (see main), so `state` is current and is saved directly
+    if listed:
         for k in listed:
             state["ops"].pop(k, None)
         save_state(state)
@@ -2136,7 +2157,7 @@ def cmd_add(cfg, args):
         # The confirmation names the requested bounds and exactly these conflicts: any other set asks again.
         token = hashlib.sha256(("%s|%s|%s|%s" % (entry["project_id"], utc(start), utc(stop), sorted(
             [("entry", str(e.get("id")), str(e.get("project_id")), utc(a), "" if b == FAR else utc(b)) for e, a, b in taken]
-            + [("request", "", str(o["project_id"]), o["start"], o["stop"]) for o in unanswered]))).encode()).hexdigest()[:16]
+            + [("request", str(o.get("attempts", 1)), str(o["project_id"]), o["start"], o["stop"]) for o in unanswered]))).encode()).hexdigest()[:16]
         if args.confirm_overlap != token:
             for e, a, b in taken:
                 print("track: entry %s (project %s) %s-%s overlaps %dm" % (
@@ -2151,14 +2172,19 @@ def cmd_add(cfg, args):
                        "rerun with --confirm-overlap %s" % token)
     body = new_entry(cfg, entry, start=utc(start), stop=utc(stop), duration=seconds)
     key = "add:" + iid_of({"project_id": entry["project_id"], "start": body["start"], "end": body["stop"]})
+    before = (state.get("ops") or {}).get(key)  # an earlier lost attempt of this very request
     if writing(cfg):  # uncertain from the start: a lost answer must never read as an absent entry
-        state.setdefault("ops", {})[key] = {**body, "uncertain": True, "origin": "add"}
+        state.setdefault("ops", {})[key] = {**body, "uncertain": True, "origin": "add", "sent_at": utc(provider_now()),
+                                            "attempts": before.get("attempts", 1) + 1 if before else 1}
         save_state(state)
     try:
         made = send(cfg, prov, "POST", "/workspaces/%s/time_entries" % cfg["workspace_id"], body)
     except Fail as err:
         if writing(cfg) and (isinstance(err, (Refused, Quota, Rejected, Keychain)) or (isinstance(err, Transient) and err.absent)):
-            state["ops"].pop(key, None)  # provably not stored
+            if before:  # provably not stored, but the earlier attempt may be: its record stays as it was
+                state["ops"][key] = before
+            else:
+                state["ops"].pop(key, None)
             save_state(state)
         raise
     if writing(cfg):
@@ -2265,9 +2291,12 @@ def held_spans(state, entries=()):
             spanned.append((e.get("id"), *span(e)))
         except Fail:
             continue
+    dropped = {w["sent"] for w in state.get("discarded") or []}
     for w in state.get("discarded") or []:  # shortcut: never purged, an entry per discard; prune past 200 discards
         own = next(((c, d) for i, c, d in spanned if i == w["sent"]), None)
         for i, c, d in spanned if own else ():
+            if i in dropped and i < w["sent"]:  # both discarded: the lower id's record holds their overlap, once
+                continue
             if i != w["sent"] and c < own[1] and d > own[0]:
                 spans.setdefault(w["sent"], []).append((max(own[0], c), min(own[1], d)))
     return spans

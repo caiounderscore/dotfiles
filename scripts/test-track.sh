@@ -1398,6 +1398,19 @@ PY
   assert_eq "0 0" "$(python3 -B -I "$snippet" "$TRACK_SOURCE" | tail -n 1)" "no POST and no reservation once a manual block exists"
 }
 
+test_review_a_transient_orphan_read_lets_the_pending_publish_but_the_cycle_fails() {
+  reset_sim
+  sync_config true
+  orphan_state 2026-11-12T12:00:00Z 2026-11-12T12:30:00Z
+  jq '.sync_attempts = 1' "$CONFIG_FILE" >"$CONFIG_FILE.new" && mv "$CONFIG_FILE.new" "$CONFIG_FILE"
+  sim "__fail?code=500&n=1&skip=2&methods=GET"  # the timer and the main read pass; the orphan's own read fails once
+  sync_at 09:31:00
+  assert_eq 1 "$RC" "the cycle ends as a network failure"
+  assert_eq 1 "$(count_req POST)" "the pending interval is published all the same"
+  assert_eq '"server"' "$(state_q .access.cause)" "the failure is recorded the normal way"
+  assert_eq null "$(state_q '.sync.last_ok // null')" "no success is recorded"
+}
+
 test_an_unconfirmed_start_of_our_own_is_never_taken_for_a_manual_timer() {
   local cmd
   for cmd in status sync; do
@@ -1499,6 +1512,57 @@ test_ticket21_a_sync_drops_the_record_of_an_add_without_adopting_it() {
   run_in "$P/pradera" "${ADD_9H[@]}"
   assert_in "$OUT" "already exists" "the visible entry makes the repetition a no-op"
   assert_eq 1 "$(count_req POST)" "still one POST"
+}
+
+# add_op_state SENT_AT: the record of a manual add (09:00-10:00, project 22) whose answer never came.
+add_op_state() {
+  write_state "$(jq -nc --arg s "$1" '{ops: {"add:x": {project_id: 22, start: "2026-12-03T12:00:00Z", stop: "2026-12-03T13:00:00Z",
+    uncertain: true, origin: "add", sent_at: $s, created_with: "dotfiles-track"}}}')"
+}
+
+test_ticket21_an_add_record_expires_after_the_recheck_window_and_is_no_longer_read() {
+  reset_sim
+  sync_config true
+  add_op_state 2026-12-02T11:00:00Z  # 25 h before the sync below
+  sync_at 12:00:00
+  assert_in "$OUT" "pedido do add sem resposta expirou; confira no Toggl" "the expiry is announced"
+  assert_eq '{}' "$(state_q '.ops // {}')" "the record is gone"
+  assert_eq 0 "$(jq -s '[.[] | select(.path | contains("2026-12-03"))] | length' "$REQUEST_LOG")" "its window is not read"
+  assert_eq 0 "$(mutations)" "no POST"
+}
+
+test_ticket21_an_unanswered_add_does_not_stop_a_review_from_confirming_its_window() {
+  reset_sim
+  sync_config false
+  write_state "$(jq -nc '{activity: {closed: [], uncertain: [{project_id: 22, start: "2026-12-03T12:00:00Z", end: "2026-12-03T12:30:00Z",
+    reason: "overlap", other_project_ids: []}]}, ops: {"add:x": {project_id: 22, start: "2026-12-03T12:10:00Z", stop: "2026-12-03T12:20:00Z",
+    uncertain: true, origin: "add", sent_at: "2026-12-03T12:20:00Z", created_with: "dotfiles-track"}}}')"
+  TRACK_NOW_T="$(tstamp 09:35:00)" run_in "$P/pradera" review "$(review_id_q)" --confirm "Data Consulting"
+  assert_eq 0 "$RC" "only the sync's attempts block a review"
+}
+
+test_ticket21_each_resend_invalidates_the_previous_token_and_a_refused_one_keeps_the_record() {
+  reset_sim
+  write_config true
+  sim __drop
+  sim "__hide?id=1"
+  run_in "$P/pradera" "${ADD_9H[@]}"
+  run_in "$P/pradera" "${ADD_9H[@]}"
+  local t1 t2
+  t1=$(overlap_token)
+  sim __failpost  # a 429 before the write: provably absent
+  run_in "$P/pradera" "${ADD_9H[@]}" --confirm-overlap "$t1"
+  assert_eq 2 "$(count_req POST)" "the first POST and the refused resend"
+  assert_eq '[1]' "$(state_q '[.ops[].attempts]')" "the refused resend leaves the earlier record as it was"
+  sim __drop
+  sim "__hide?id=2"
+  run_in "$P/pradera" "${ADD_9H[@]}" --confirm-overlap "$t1"  # the second resend is lost too
+  assert_eq 3 "$(count_req POST)" "the resend went out"
+  run_in "$P/pradera" "${ADD_9H[@]}" --confirm-overlap "$t1"
+  [[ $RC -ne 0 ]] || fail "the token of the first resend must not serve again"
+  assert_eq 3 "$(count_req POST)" "no POST on the old token"
+  t2=$(overlap_token)
+  [[ -n "$t2" && "$t2" != "$t1" ]] || fail "a new token is shown after the lost resend"
 }
 
 test_ticket21_the_token_covers_the_project_of_each_conflict() {
@@ -1757,6 +1821,22 @@ PY
   assert_eq "0 0" "$(python3 -B -I "$snippet" "$TRACK_SOURCE" | tr '\n' ' ' | sed 's/ $//')" "a discarded attempt is not adopted back"
 }
 
+test_ticket23_two_discarded_published_entries_hold_their_overlap_once() {
+  local snippet="$TEST_ROOT_REAL/held-twice.py"
+  cat >"$snippet" <<'PY'
+import importlib.machinery, importlib.util, sys
+loader = importlib.machinery.SourceFileLoader("track_cli", sys.argv[1])
+mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("track_cli", loader))
+loader.exec_module(mod)
+entries = [{"id": 1, "start": "2026-12-03T12:00:00Z", "stop": "2026-12-03T12:30:00Z"},
+           {"id": 2, "start": "2026-12-03T12:20:00Z", "stop": "2026-12-03T12:40:00Z"}]
+state = {"discarded": [{"sent": 1, "contested": []}, {"sent": 2, "contested": []}]}
+held = mod.held_spans(state, entries)
+print(sorted((k, len(v)) for k, v in held.items()))
+PY
+  assert_eq "[(1, 1)]" "$(python3 -B -I "$snippet" "$TRACK_SOURCE")" "the shared 09:20-09:30 is held by one entry only"
+}
+
 test_ticket23_a_moved_manual_entry_holds_only_the_time_it_still_crosses() {
   overlap_discarded
   sim __edit '{"id":2,"start":"2026-12-03T12:25:00Z","duration":900}'  # the person moves the phone entry to 09:25-09:40
@@ -1834,6 +1914,11 @@ run_test "ticket 10 an unreachable provider on an empty explicit sync is reporte
 run_test "ticket 21 add over an occupied period warns, and one confirmed request posts once" test_ticket21_add_over_an_occupied_period_warns_and_posts_once_when_confirmed
 run_test "ticket 21 an add whose answer was lost is a conflict until confirmed again" test_ticket21_an_add_whose_answer_was_lost_is_a_conflict_until_confirmed_again
 run_test "ticket 21 a sync drops the record of an add without adopting it" test_ticket21_a_sync_drops_the_record_of_an_add_without_adopting_it
+run_test "ticket 21 an add record expires after the re-check window and is no longer read" test_ticket21_an_add_record_expires_after_the_recheck_window_and_is_no_longer_read
+run_test "ticket 21 an unanswered add does not stop a review from confirming its window" test_ticket21_an_unanswered_add_does_not_stop_a_review_from_confirming_its_window
+run_test "ticket 21 each resend invalidates the previous token and a refused one keeps the record" test_ticket21_each_resend_invalidates_the_previous_token_and_a_refused_one_keeps_the_record
+run_test "review a transient orphan read lets the pending publish but the cycle fails" test_review_a_transient_orphan_read_lets_the_pending_publish_but_the_cycle_fails
+run_test "ticket 23 two discarded published entries hold their overlap once" test_ticket23_two_discarded_published_entries_hold_their_overlap_once
 run_test "ticket 21 the token covers the project of each conflict" test_ticket21_the_token_covers_the_project_of_each_conflict
 run_test "ticket 21 an entry that began before the old margin is a conflict" test_ticket21_an_entry_that_began_before_the_old_margin_is_a_conflict
 run_test "ticket 21 a running timer conflicts and a changed conflict set is presented again" test_ticket21_a_running_timer_conflicts_and_a_changed_conflict_set_is_presented_again
