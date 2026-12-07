@@ -491,7 +491,8 @@ EOF
   assert_eq null "$(state_q '.activity.closed // null')" "zero confirmed seconds"
   status_at 09:06:00
   assert_not_in "$OUT" "open:" "status shows no open interval"
-  assert_in "$OUT" "candidates: 2 with zero confirmed hours; latest: generic shell submission" "navigation is a candidate"
+  assert_in "$OUT" "candidates: 1 with zero confirmed hours; latest: generic shell submission" "repeats collapse into one candidate"
+  assert_eq '["2026-12-03T12:05:00Z"]' "$(state_q '[.activity.candidates[].at]')" "the candidate keeps the latest moment"
 
   # Open interval whose last proven work was 08:59: navigation does not extend it past the idle limit.
   reset_sim
@@ -508,7 +509,7 @@ EOF
   hook_nav 09:05:00 nested "cd . $sentinel"
   hook_nav 09:06:00 nested "cd deep && make $sentinel"
   no_interval || fail "a generic submission opened an interval"
-  assert_eq '["generic shell submission","generic shell submission"]' "$(state_q '[.activity.candidates[].reason]')" "both are candidates"
+  assert_eq '["generic shell submission"]' "$(state_q '[.activity.candidates[].reason]')" "both submissions are one collapsed candidate"
   sig 09:07:00 claude prompt /dev/ttys053
   assert_eq '"2026-12-03T12:07:00Z"' "$(state_q .activity.interval.start)" "the independent signal opens the interval at 09:07"
   status_at 09:08:00
@@ -523,6 +524,21 @@ EOF
   assert_not_in "$ERR" "$sentinel" "diagnostics (stderr)"
   assert_eq 0 "$(grep -cE 'BUFFER|history|\$\{?[@*]|\$\{?argv|preexec\(\) \{[^}]*\$1' "$HOOK_FILE" | tr -d ' ')" "the hook source reads no text"
   rm -f "$TEST_HOME/.local/bin/track"
+}
+
+test_ticket19_generic_submissions_never_push_out_a_specific_candidate_nor_outrank_one() {
+  reset_sim
+  sync_config true
+  FG_JSON='{"status":"unmapped"}' sig 09:00:00 claude prompt /dev/ttys053
+  local i
+  for i in $(seq 30); do sig "09:10:$(printf %02d "$i")" zsh command /dev/ttys053; done
+  no_interval || fail "a generic submission opened an interval"
+  assert_eq '["foreground unmapped","generic shell submission"]' "$(state_q '[.activity.candidates[].reason]')"     "30 submissions leave the specific candidate and one collapsed entry"
+  run_in "$P/pradera" auto disable
+  assert_eq 0 "$RC" "auto disable"
+  sig 09:20:00 zsh command /dev/ttys053
+  assert_eq '"automation disabled"' "$(state_q '.activity.candidates[-1].reason')" "the stronger reason wins over the generic one"
+  no_interval || fail "a zsh submission opened an interval while automation was disabled"
 }
 
 # ---------------------------------------------------------------- hook installation
@@ -1306,6 +1322,7 @@ run_test "failures are reported; the token stays out of output, state and argume
 run_test "fix 7 corrupt state fails closed and state is written privately" test_state_is_never_guessed_and_is_written_privately
 run_test "A04 zsh hooks forward no command line, never block and cost nothing without the binary" test_zsh_hooks_never_forward_the_command_line_and_never_block
 run_test "ticket 19 directory navigation is a candidate, never work; only an independent signal opens the block" test_ticket19_directory_navigation_never_counts_as_work
+run_test "ticket 19 generic submissions collapse, never push out a specific candidate nor outrank a stronger reason" test_ticket19_generic_submissions_never_push_out_a_specific_candidate_nor_outrank_one
 run_test "setup --hooks previews, then merges only track's entries idempotently with a backup" test_setup_hooks_previews_then_merges_idempotently
 run_test "review 9 overrides need test mode; the provider clock is real; the real-Mac default confirms nothing" test_review9_overrides_need_test_mode_and_the_provider_clock_is_real
 run_test "review 11 zsh hooks call only the installed binary" test_review11_zsh_hooks_call_only_the_installed_binary

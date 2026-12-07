@@ -43,6 +43,7 @@ WORK_KINDS = ("command", "prompt")  # the only signals that prove interactive wo
 IDLE_SECONDS = 600
 FOCUS_HOLD = ("paused", "breakDue", "overlayActive")
 MAX_CANDIDATES = 20
+GENERIC_SUBMISSION = "generic shell submission"
 HOOK_PREFIX = '"$HOME/.local/bin/track" signal --source '
 HOOK_FILES = (("claude", ".claude/settings.json"), ("codex", ".codex/hooks.json"))
 MAX_PAGES = 50
@@ -812,7 +813,9 @@ def leave(act, tab):
 def note_candidate(act, t, pid, by, reason):
     item = {"at": utc(t), "project_id": pid, "source": by["source"], "kind": by["kind"], "reason": reason}
     items = act.setdefault("candidates", [])
-    if item not in items:
+    if reason == GENERIC_SUBMISSION and items and items[-1]["reason"] == reason and items[-1]["project_id"] == pid:
+        items[-1]["at"] = item["at"]  # repeats collapse to the latest moment so they cannot push out specific reasons
+    elif item not in items:
         items.append(item)
         del items[:-MAX_CANDIDATES]
 
@@ -1032,14 +1035,14 @@ def signal_action(ev, auto=True):
             pid = ev["pid"]
             if ev.get("doubt"):
                 note_candidate(act, t, pid, by, ev["doubt"])
-            elif by["source"] == "zsh":  # a submission cannot tell `cd` from work; only an independent signal proves it
-                note_candidate(act, t, pid, by, "generic shell submission")
             elif not auto and (act.get("interval") or {}).get("project_id") != pid:  # disabled: only the open interval goes on
                 note_candidate(act, t, pid, by, "automation disabled")
             elif act.get("focus_unreadable"):
                 note_candidate(act, t, pid, by, "focus-unreadable")
             elif (act.get("focus") or {}).get("phase") in FOCUS_HOLD:
                 note_candidate(act, t, pid, by, "during focus hold")
+            elif by["source"] == "zsh":  # a submission cannot tell `cd` from work; only an independent signal proves it
+                note_candidate(act, t, pid, by, GENERIC_SUBMISSION)
             # shortcut: an agent prompt hook is not independent evidence of a human; a scheduled or looped prompt in
             # the selected tab keeps an interval alive until the idle limit. The pilot decides how to tell them apart.
             elif (recorded_until(act) or t) > t:
