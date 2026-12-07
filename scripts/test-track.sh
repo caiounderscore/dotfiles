@@ -1457,6 +1457,64 @@ test_ticket21_add_over_an_occupied_period_warns_and_posts_once_when_confirmed() 
   assert_eq 1 "$(count_req POST)" "repeating the request posts nothing more"
 }
 
+test_ticket21_an_add_whose_answer_was_lost_is_a_conflict_until_confirmed_again() {
+  reset_sim
+  write_config true
+  manual_entry 25 2026-12-03T12:15:00Z 2026-12-03T12:45:00Z  # id 1
+  run_in "$P/pradera" "${ADD_9H[@]}"
+  local old fresh
+  old=$(overlap_token)
+  sim __drop
+  sim "__hide?id=2"  # the POST is stored as id 2, its answer is lost and no read lists it
+  run_in "$P/pradera" "${ADD_9H[@]}" --confirm-overlap "$old"
+  [[ $RC -ne 0 ]] || fail "a lost answer must fail"
+  assert_eq 1 "$(count_req POST)" "one POST"
+  assert_eq '["add"]' "$(state_q '[.ops[].origin]')" "the attempt is recorded before the answer, as an add"
+  run_in "$P/pradera" "${ADD_9H[@]}" --confirm-overlap "$old"
+  [[ $RC -ne 0 ]] || fail "the old confirmation must not be valid"
+  assert_eq 1 "$(count_req POST)" "the old token sends nothing"
+  assert_in "$ERR" "pedido sem resposta, pode já estar no Toggl" "the warning names the unanswered request"
+  fresh=$(overlap_token)
+  [[ -n "$fresh" && "$fresh" != "$old" ]] || fail "the request is presented again with its own token"
+  run_in "$P/pradera" "${ADD_9H[@]}"
+  assert_eq 1 "$(count_req POST)" "no token, no POST"
+  run_in "$P/pradera" "${ADD_9H[@]}" --confirm-overlap "$fresh"
+  assert_eq 0 "$RC" "the new token is the person's explicit way out"
+  assert_eq 2 "$(count_req POST)" "one more POST"
+  assert_eq '{}' "$(state_q '.ops // {}')" "the answer clears the record"
+}
+
+test_ticket21_a_sync_drops_the_record_of_an_add_without_adopting_it() {
+  reset_sim
+  sync_config true
+  sim __drop
+  sim "__hide?id=1"
+  run_in "$P/pradera" "${ADD_9H[@]}"
+  [[ $RC -ne 0 ]] || fail "a lost answer must fail"
+  sim __unhide
+  sync_at 12:00:00
+  assert_eq '{}' "$(state_q '.ops // {}')" "the entry turned up: the record is gone"
+  assert_eq 0 "$(state_q '(.activity.closed // []) | length')" "nothing is adopted as local activity"
+  assert_eq 0 "$(state_q '(.activity.uncertain // []) | length')" "nothing is in review"
+  run_in "$P/pradera" "${ADD_9H[@]}"
+  assert_in "$OUT" "already exists" "the visible entry makes the repetition a no-op"
+  assert_eq 1 "$(count_req POST)" "still one POST"
+}
+
+test_ticket21_the_token_covers_the_project_of_each_conflict() {
+  reset_sim
+  write_config true
+  manual_entry 25 2026-12-03T12:15:00Z 2026-12-03T12:45:00Z
+  run_in "$P/pradera" "${ADD_9H[@]}"
+  local first
+  first=$(overlap_token)
+  sim '__edit' '{"id":1,"project_id":22}'  # the same entry, now in another project
+  run_in "$P/pradera" "${ADD_9H[@]}" --confirm-overlap "$first"
+  [[ $RC -ne 0 ]] || fail "a conflict that changed project must be confirmed again"
+  assert_eq 0 "$(mutations)" "no POST on the stale token"
+  assert_in "$ERR" "project 22" "the new conflict is shown"
+}
+
 test_ticket21_an_entry_that_began_before_the_old_margin_is_a_conflict() {
   reset_sim
   write_config true
@@ -1774,6 +1832,9 @@ run_test "ticket 10 a block recorded before the reservation stops every POST" te
 run_test "ticket 10 an unconfirmed start of our own is not a manual timer" test_an_unconfirmed_start_of_our_own_is_never_taken_for_a_manual_timer
 run_test "ticket 10 an unreachable provider on an empty explicit sync is reported, not remembered" test_an_unreachable_provider_on_an_empty_explicit_sync_is_reported_and_not_remembered
 run_test "ticket 21 add over an occupied period warns, and one confirmed request posts once" test_ticket21_add_over_an_occupied_period_warns_and_posts_once_when_confirmed
+run_test "ticket 21 an add whose answer was lost is a conflict until confirmed again" test_ticket21_an_add_whose_answer_was_lost_is_a_conflict_until_confirmed_again
+run_test "ticket 21 a sync drops the record of an add without adopting it" test_ticket21_a_sync_drops_the_record_of_an_add_without_adopting_it
+run_test "ticket 21 the token covers the project of each conflict" test_ticket21_the_token_covers_the_project_of_each_conflict
 run_test "ticket 21 an entry that began before the old margin is a conflict" test_ticket21_an_entry_that_began_before_the_old_margin_is_a_conflict
 run_test "ticket 21 a running timer conflicts and a changed conflict set is presented again" test_ticket21_a_running_timer_conflicts_and_a_changed_conflict_set_is_presented_again
 run_test "ticket 21 a running timer without an id still gets a normal warning" test_ticket21_a_running_timer_without_an_id_still_gets_a_normal_warning

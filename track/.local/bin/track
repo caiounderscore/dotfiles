@@ -1526,7 +1526,10 @@ def reconcile_cycle(cfg, prov, ctx):
         ctx["reached"] = True
         if found:
             ids.add(found["id"])
-            changes.append(lambda st, iid=iid, op=op, eid=found["id"]: adopt(st, iid, op, eid))
+            if op.get("origin") == "add":  # a manual add is not local activity: its record only goes
+                changes.append(lambda st, iid=iid: (st.get("ops") or {}).pop(iid, None))
+            else:
+                changes.append(lambda st, iid=iid, op=op, eid=found["id"]: adopt(st, iid, op, eid))
             print("sync: found the entry of an unanswered request; not sent again")
 
     todo = []
@@ -2106,31 +2109,62 @@ def cmd_add(cfg, args):
         raise Fail("stop must be after start, in whole seconds")
     if stop > provider_now():
         raise Fail("stop is in the future")
-    if uncertain_ops(load_state(), start, stop):
+    state = load_state()
+    if any(o.get("origin") != "add" for o in uncertain_ops(state, start, stop)):  # the sync's attempts are never overridden
         raise Fail("an unanswered request of this period may already be in Toggl; nothing was sent. Check Toggl first")
     check_project(cfg, prov, entry)  # before the world read: the read-to-POST window stays short
     # shortcut: read_world looks back LOOKBACK (7 days), so a closed entry started earlier that ends inside the window is not seen;
     # improve if a timer forgotten for over a week shows up.
     world, _ = read_world(prov, start, stop)  # a failed read or the 1,000-entry ceiling raises: nothing is sent
+    # An earlier add whose answer was lost: once its entry is listed the record only goes, never adopted as local activity.
+    adds = {k: o for k, o in (state.get("ops") or {}).items() if o.get("origin") == "add" and o.get("uncertain")}
+    listed = [k for k, o in adds.items() if any(
+        e.get("project_id") == o["project_id"] and e.get("created_with", CREATED_WITH) == CREATED_WITH
+        and span(e) == (at(o["start"]), at(o["stop"])) for e in world)]
+    if listed:  # the command holds the state lock (see main), so `state` is current and is saved directly
+        for k in listed:
+            state["ops"].pop(k, None)
+        save_state(state)
     for e in world:
         if (e.get("project_id") == entry["project_id"] and e.get("stop")
                 and span(e) == (start, stop)):
             print("entry already exists; nothing to do")
             return 0
     taken = [(e, *s) for e in world if (s := span(e))[0] < stop and s[1] > start]
-    if taken:
-        # The confirmation names the requested bounds and exactly these entries: any other conflict set asks again.
+    unanswered = [o for k, o in adds.items() if k not in listed and at(o["start"]) < stop and at(o["stop"]) > start]
+    if taken or unanswered:
+        # The confirmation names the requested bounds and exactly these conflicts: any other set asks again.
         token = hashlib.sha256(("%s|%s|%s|%s" % (entry["project_id"], utc(start), utc(stop), sorted(
-            (str(e.get("id")), utc(a), "" if b == FAR else utc(b)) for e, a, b in taken))).encode()).hexdigest()[:16]
+            [("entry", str(e.get("id")), str(e.get("project_id")), utc(a), "" if b == FAR else utc(b)) for e, a, b in taken]
+            + [("request", "", str(o["project_id"]), o["start"], o["stop"]) for o in unanswered]))).encode()).hexdigest()[:16]
         if args.confirm_overlap != token:
             for e, a, b in taken:
                 print("track: entry %s (project %s) %s-%s overlaps %dm" % (
                     e.get("id"), e.get("project_id"), local_time(cfg, utc(a)), "running" if b == FAR else local_time(cfg, utc(b)),
                     (min(b, stop) - max(a, start)).total_seconds() // 60), file=sys.stderr)
+            for o in unanswered:
+                a, b = at(o["start"]), at(o["stop"])
+                print("track: pedido sem resposta, pode já estar no Toggl (project %s) %s-%s overlaps %dm" % (
+                    o["project_id"], local_time(cfg, o["start"]), local_time(cfg, o["stop"]),
+                    (min(b, stop) - max(a, start)).total_seconds() // 60), file=sys.stderr)
             raise Fail("the requested time is already taken; nothing was sent. To add it anyway: "
                        "rerun with --confirm-overlap %s" % token)
     body = new_entry(cfg, entry, start=utc(start), stop=utc(stop), duration=seconds)
-    if send(cfg, prov, "POST", "/workspaces/%s/time_entries" % cfg["workspace_id"], body):
+    key = "add:" + iid_of({"project_id": entry["project_id"], "start": body["start"], "end": body["stop"]})
+    if writing(cfg):  # uncertain from the start: a lost answer must never read as an absent entry
+        state.setdefault("ops", {})[key] = {**body, "uncertain": True, "origin": "add"}
+        save_state(state)
+    try:
+        made = send(cfg, prov, "POST", "/workspaces/%s/time_entries" % cfg["workspace_id"], body)
+    except Fail as err:
+        if writing(cfg) and (isinstance(err, (Refused, Quota, Rejected, Keychain)) or (isinstance(err, Transient) and err.absent)):
+            state["ops"].pop(key, None)  # provably not stored
+            save_state(state)
+        raise
+    if writing(cfg):
+        state["ops"].pop(key, None)
+        save_state(state)
+    if made:
         print("added %ds" % seconds)
     return 0
 
