@@ -1393,6 +1393,9 @@ def uncertain_ops(state, a, b):
 
 def adopt(state, iid, op, eid):
     """The entry of an unanswered attempt turned up after its interval went to review: back to published."""
+    if not (state.get("ops") or {}).get(iid, {}).get("uncertain"):  # decided under the lock: a `review --discard` ended it
+        print("sync: the entry of an unanswered request was found after its attempt was discarded; ignored", file=sys.stderr)
+        return
     act = state["activity"]
     act["uncertain"] = [w for w in act.get("uncertain", []) if (w["project_id"], w["start"], w["end"]) !=
                         (op["project_id"], op["start"], op["stop"])]
@@ -1468,7 +1471,15 @@ def reconcile_cycle(cfg, prov, ctx):
     subjects = pending + recheck
     world, cur = read_world(prov, min(at(c["start"]) for c in subjects), max(at(c["end"]) for c in subjects)) \
         if subjects else ([], None)  # an old orphan is read apart below: it must not stretch this read to the ceiling
-    ctx["reached"] = True
+    if subjects:
+        ctx["reached"] = True
+    elif ctx.get("explicit"):  # only orphans: an explicit sync still looks for a timer started elsewhere
+        try:
+            cur = prov.current()
+            ctx["reached"] = True
+        except Fail as err:
+            note_access(cfg, err)
+            print("sync: timer unavailable (%s)" % clean(err))
     ids, by_id = known_ids(state), {e["id"]: e for e in world if e.get("id") is not None}
     changes, blocked = [], False
 
@@ -1477,10 +1488,9 @@ def reconcile_cycle(cfg, prov, ctx):
                 if e.get("id") != own and span(e)[0] < b and span(e)[1] > a]
 
     if foreign_timer(state, cur):
-        why = foreign_why(cfg, cur)
-        changes.append(lambda st: block_manual(st, why))
+        print("sync: %s; automation is suspended until track resume" % foreign_why(cfg, cur))
+        watch_timer(cfg, state, cur)  # the block is local state: recorded in observation too, and nothing else is
         blocked = True
-        print("sync: %s; automation is suspended until track resume" % why)
 
     for s in recheck:  # published entries are compared with exactly what was sent, and never touched
         a, b = at(s["start"]), at(s["end"])
@@ -1507,6 +1517,8 @@ def reconcile_cycle(cfg, prov, ctx):
     for iid, op in orphans.items():  # its interval is in review: the entry, once visible, settles the attempt
         try:
             rows = [e for e in prov.entries_window(at(op["start"]), at(op["stop"])) if not e.get("server_deleted_at")]
+        except (Quota, Rejected, Keychain):  # these end the whole cycle through sync_cycle, which records the wait
+            raise
         except Fail as err:  # one unreadable attempt never holds back the normal pending; it is tried again next time
             print("sync: the entry of an unanswered request could not be read (%s); tried again next sync" % clean(err))
             continue

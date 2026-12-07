@@ -1327,6 +1327,42 @@ test_review_an_orphan_that_cannot_be_read_does_not_stop_the_pending_from_publish
   assert_in "$OUT$(<"$ERR")" "unanswered request" "the failure is diagnosed"
 }
 
+test_review_an_orphan_read_that_hits_the_quota_stops_the_cycle_and_records_the_wait() {
+  reset_sim
+  sync_config true
+  orphan_state 2026-11-12T12:00:00Z 2026-11-12T12:30:00Z
+  sim "__fail?code=402&reset=60&n=1&skip=2&methods=GET"  # the timer and the main read pass; the orphan's own read is 402
+  sync_at 09:31:00
+  assert_eq 1 "$RC" "the cycle stops with the quota"
+  assert_eq '"quota"' "$(state_q .access.cause)" "the wait is recorded"
+  assert_eq '"2026-12-03T12:32:00Z"' "$(state_q .access.until)" "the wait comes from the 60 s header"
+  assert_eq null "$(state_q '.sync.last_ok // null')" "no success is recorded"
+  assert_eq 0 "$(count_req POST)" "nothing is published after the quota"
+}
+
+test_ticket10_observation_with_a_queue_records_only_the_manual_block() {
+  reset_sim
+  sync_config false
+  closed_state 22 2026-12-03T12:00:00Z 2026-12-03T12:30:00Z
+  sim __manual '{"project_id":25,"start":"2026-12-03T12:10:00Z"}'  # the phone timer, another project, over the queue
+  sync_at 09:31:00
+  assert_eq '"manual"' "$(state_q .external.kind)" "the block is recorded in observation too"
+  assert_eq '[["2026-12-03T12:00:00Z","2026-12-03T12:30:00Z"]]' "$(state_q '[.activity.closed[] | [.start, .end]]')" "the queue is untouched"
+  assert_eq 0 "$(state_q '(.activity.uncertain // []) | length')" "nothing went to review"
+  assert_eq 0 "$(mutations)" "no mutation"
+}
+
+test_ticket10_an_orphan_only_explicit_sync_reads_the_timer_and_blocks() {
+  reset_sim
+  sync_config true
+  write_state '{"activity":{"closed":[],"uncertain":[{"project_id":22,"start":"2026-11-12T12:00:00Z","end":"2026-11-12T12:30:00Z","reason":"x","other_project_ids":[]}]},"ops":{"o":{"project_id":22,"start":"2026-11-12T12:00:00Z","stop":"2026-11-12T12:30:00Z","uncertain":true,"created_with":"dotfiles-track"}}}'
+  sim __manual '{"project_id":25,"start":"2026-12-03T12:10:00Z"}'
+  sync_at 09:31:00
+  assert_eq 1 "$(current_gets)" "the running timer is read once"
+  assert_eq '"manual"' "$(state_q .external.kind)" "the orphan-only sync blocks on the phone timer"
+  assert_eq 0 "$(mutations)" "no mutation"
+}
+
 test_an_unconfirmed_start_of_our_own_is_never_taken_for_a_manual_timer() {
   local cmd
   for cmd in status sync; do
@@ -1610,6 +1646,24 @@ PY
   assert_eq "1 41" "$(python3 -B -I "$snippet" "$TRACK_SOURCE")" "one interval, published as 41"
 }
 
+test_ticket23_adopt_never_undoes_a_concurrent_discard() {
+  local snippet="$TEST_ROOT_REAL/adopt-discard.py"
+  cat >"$snippet" <<'PY'
+import importlib.machinery, importlib.util, sys
+loader = importlib.machinery.SourceFileLoader("track_cli", sys.argv[1])
+mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("track_cli", loader))
+loader.exec_module(mod)
+op = {"project_id": 22, "start": "2026-12-03T12:00:00Z", "stop": "2026-12-03T12:30:00Z"}
+state = {"activity": {"closed": [], "uncertain": []}, "ops": {}}  # `review --discard` ended the attempt meanwhile
+mod.adopt(state, "i", op, 41)
+print(len(state["activity"]["closed"]))
+state = {"activity": {"closed": [], "uncertain": []}, "ops": {"i": dict(op)}}  # an op that is no longer uncertain
+mod.adopt(state, "i", op, 41)
+print(len(state["activity"]["closed"]))
+PY
+  assert_eq "0 0" "$(python3 -B -I "$snippet" "$TRACK_SOURCE" | tr '\n' ' ' | sed 's/ $//')" "a discarded attempt is not adopted back"
+}
+
 test_ticket23_a_moved_manual_entry_holds_only_the_time_it_still_crosses() {
   overlap_discarded
   sim __edit '{"id":2,"start":"2026-12-03T12:25:00Z","duration":900}'  # the person moves the phone entry to 09:25-09:40
@@ -1678,6 +1732,9 @@ run_test "review a visit open at resume is reviewed in observation, with zero mu
 run_test "review a visit timer is named, and our own start is never foreign, with a queue too" test_review_a_visit_timer_blocks_with_its_own_reason_and_our_own_start_is_not_foreign_with_a_queue
 run_test "review watch_timer rechecks the pending inside the lock" test_review_watch_timer_rechecks_the_pending_inside_the_lock
 run_test "review an unreadable orphan does not stop the pending from publishing" test_review_an_orphan_that_cannot_be_read_does_not_stop_the_pending_from_publishing
+run_test "review an orphan read that hits the quota stops the cycle and records the wait" test_review_an_orphan_read_that_hits_the_quota_stops_the_cycle_and_records_the_wait
+run_test "ticket 10 observation with a queue records only the manual block" test_ticket10_observation_with_a_queue_records_only_the_manual_block
+run_test "ticket 10 an orphan-only explicit sync reads the timer and blocks" test_ticket10_an_orphan_only_explicit_sync_reads_the_timer_and_blocks
 run_test "ticket 10 an unconfirmed start of our own is not a manual timer" test_an_unconfirmed_start_of_our_own_is_never_taken_for_a_manual_timer
 run_test "ticket 10 an unreachable provider on an empty explicit sync is reported, not remembered" test_an_unreachable_provider_on_an_empty_explicit_sync_is_reported_and_not_remembered
 run_test "ticket 21 add over an occupied period warns, and one confirmed request posts once" test_ticket21_add_over_an_occupied_period_warns_and_posts_once_when_confirmed
@@ -1690,6 +1747,7 @@ run_test "ticket 23 a discarded overlap stays out of the totals after a restart 
 run_test "ticket 23 correcting the automatic entry does not discount twice" test_ticket23_correcting_the_automatic_entry_does_not_discount_twice
 run_test "ticket 23 an old unanswered attempt is read apart and a discard ends it" test_ticket23_an_old_unanswered_attempt_is_read_apart_and_discard_ends_it
 run_test "ticket 23 adopting twice never duplicates the interval" test_ticket23_adopting_twice_never_duplicates_the_interval
+run_test "ticket 23 adopt never undoes a concurrent discard" test_ticket23_adopt_never_undoes_a_concurrent_discard
 run_test "ticket 23 a moved manual entry holds only the time it still crosses" test_ticket23_a_moved_manual_entry_holds_only_the_time_it_still_crosses
 run_test "ticket 23 extending the manual entry holds only the current intersection" test_ticket23_extending_the_manual_entry_holds_only_the_current_intersection
 run_test "ticket 23 a discarded overlap is not a local estimate in the allowance" test_ticket23_a_discarded_overlap_is_not_a_local_estimate_in_the_allowance
