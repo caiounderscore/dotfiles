@@ -162,6 +162,7 @@ class H(BaseHTTPRequestHandler):
             start = body.get("start") or now()
             e = dict(workspace_id=WID, project_id=body["project_id"], start=start, stop=body.get("stop"),
                      duration=secs(body["stop"], start) if body.get("stop") else -1, created_with="mobile", tags=body.get("tags", []))
+            if body.get("nocw"): del e["created_with"]  # a read that omits created_with
             if not body.get("noid"): e["id"] = nxt[0]; nxt[0] += 1
             entries.append(e)
         elif path == "/__edit":  # a correction made at the provider
@@ -1173,6 +1174,35 @@ test_a_manual_block_survives_a_failed_read_and_a_quota_wait_costs_no_request() {
   assert_eq '"manual"' "$(state_q .external.kind)" "the block stays"
 }
 
+test_an_unconfirmed_start_of_our_own_is_never_taken_for_a_manual_timer() {
+  local cmd
+  for cmd in status sync; do
+    reset_sim
+    sync_config true
+    write_state '{"pending":{"project_id":22,"start":"2026-12-03T12:10:00Z"}}'  # the POST answer was lost
+    sim __manual '{"project_id":22,"start":"2026-12-03T12:10:00Z","nocw":true}'  # the read omits created_with
+    TRACK_NOW_T="$(tstamp 09:30:00)" run_in "$P/pradera" "$cmd"
+    assert_eq 0 "$RC" "$cmd"
+    assert_eq null "$(state_q '.external // null')" "$cmd did not block on our own timer"
+  done
+}
+
+test_an_unreachable_provider_on_an_empty_explicit_sync_is_reported_and_not_remembered() {
+  reset_sim
+  sync_config true
+  write_state '{}'
+  sim "__fail?code=0"
+  TRACK_NOW_T="$(tstamp 09:30:00)" run_in "$P/pradera" sync
+  assert_eq 0 "$RC" "sync exits as status does when the read fails"
+  assert_in "$OUT" "timer unavailable" "the diagnostic reports the failure"
+  assert_eq 1 "$(request_count)" "one attempt, no retries"
+  assert_eq null "$(state_q '.access // null')" "no access cause recorded"
+  sim "__fail?code=off"
+  TRACK_NOW_T="$(tstamp 09:31:00)" run_in "$P/pradera" sync --auto
+  assert_not_in "$OUT" "retrying" "the next automatic sync is not held"
+  assert_eq null "$(state_q '.access // null')" "still nothing recorded"
+}
+
 test_no_automatic_put_or_delete_in_the_whole_suite() {
   [[ ! -s "$REQUEST_LOG.putdel" ]] || fail "automation sent a PUT or DELETE: $(<"$REQUEST_LOG.putdel")"
 }
@@ -1223,6 +1253,8 @@ run_test "A12 a visit read from the timer blocks local time until the exit is se
 run_test "ticket 10 a manual timer read by status or sync blocks the indicator even with an empty queue" test_a_manual_timer_read_by_status_or_sync_blocks_even_with_an_empty_queue
 run_test "ticket 10 a manual timer closes the local interval at the last proven signal; resume opens a new one" test_a_manual_timer_closes_the_local_interval_at_the_last_proven_signal
 run_test "ticket 10 a failed read keeps the block and a quota wait makes no request" test_a_manual_block_survives_a_failed_read_and_a_quota_wait_costs_no_request
+run_test "ticket 10 an unconfirmed start of our own is not a manual timer" test_an_unconfirmed_start_of_our_own_is_never_taken_for_a_manual_timer
+run_test "ticket 10 an unreachable provider on an empty explicit sync is reported, not remembered" test_an_unreachable_provider_on_an_empty_explicit_sync_is_reported_and_not_remembered
 run_test "no automatic PUT or DELETE anywhere in the suite" test_no_automatic_put_or_delete_in_the_whole_suite
 
 printf '1..%s\n' "$TEST_NUMBER"

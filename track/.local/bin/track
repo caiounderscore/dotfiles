@@ -596,6 +596,13 @@ def begin(cfg, prov, state, entry):
         print("started %s / %s" % (entry["client"], entry["project"]))
 
 
+def sent_by_us(cur, pending):
+    """Whether the running timer is the start we sent; the provider may omit created_with, so the exact start is the evidence."""
+    return bool(cur and pending and cur.get("created_with", CREATED_WITH) == CREATED_WITH
+                and cur.get("project_id") == pending["project_id"] and cur.get("id") is not None
+                and parse_time(cur["start"]) == parse_time(pending["start"]))
+
+
 def current_timer(prov, state):
     """The remote timer, after settling a pending start: adopt only the entry we sent, else forget it."""
     cur = prov.current()
@@ -603,8 +610,7 @@ def current_timer(prov, state):
     if pending is None:
         return cur
     # The provider may omit created_with on reads; the exact start we sent is then the evidence.
-    if (cur and cur.get("created_with", CREATED_WITH) == CREATED_WITH and cur.get("project_id") == pending["project_id"]
-            and cur.get("id") is not None and parse_time(cur["start"]) == parse_time(pending["start"])):
+    if sent_by_us(cur, pending):
         state["cli_timer"] = {"id": cur["id"], "project_id": cur["project_id"]}
     save_state(state)
     return cur
@@ -1281,7 +1287,8 @@ def watch_timer(cfg, state, cur):
     """A running timer track did not start owns the time: block local activity, closing the interval at its last proven
     signal. `state` is what the caller read before the network call; a start by this CLI in between makes it stale."""
     if (not cur or cur.get("stop") or cur.get("duration", -1) >= 0 or owned(state, cur)
-            or cur.get("created_with") == CREATED_WITH or cur.get("id") in known_ids(state)):
+            or cur.get("created_with") == CREATED_WITH or cur.get("id") in known_ids(state)
+            or sent_by_us(cur, state.get("pending"))):
         return
     why = "an on-site visit is running" if modality_of(cfg, cur)[0] == "onsite" else "a manual timer is running"
     with state_lock():
@@ -1414,7 +1421,13 @@ def reconcile_cycle(cfg, prov, ctx):
     recheck = [c for c in items if "sent" in c and sent_time(c) >= t - window_h]
     if not (pending or recheck):
         if ctx.get("explicit"):  # an explicit sync still looks for a timer started elsewhere
-            watch_timer(cfg, state, prov.current())
+            try:  # one attempt: an unreachable provider is reported, never remembered as a sync failure
+                cur = prov.current()
+            except Fail as err:
+                note_access(cfg, err)
+                print("sync: timer unavailable (%s); nothing to publish" % clean(err))
+                return
+            watch_timer(cfg, state, cur)
             ctx["reached"] = True
         return
     subjects = pending + recheck
