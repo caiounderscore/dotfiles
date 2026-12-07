@@ -161,7 +161,7 @@ class H(BaseHTTPRequestHandler):
         elif path == "/__manual":
             start = body.get("start") or now()
             e = dict(workspace_id=WID, project_id=body["project_id"], start=start, stop=body.get("stop"),
-                     duration=secs(body["stop"], start) if body.get("stop") else -1, created_with="mobile", tags=[])
+                     duration=secs(body["stop"], start) if body.get("stop") else -1, created_with="mobile", tags=body.get("tags", []))
             if not body.get("noid"): e["id"] = nxt[0]; nxt[0] += 1
             entries.append(e)
         elif path == "/__edit":  # a correction made at the provider
@@ -1022,6 +1022,77 @@ test_a_review_confirmed_inside_a_published_entry_is_never_published_on_top_of_it
   assert_eq '[[22,"2026-12-03T12:00:00Z","2026-12-03T12:08:00Z",480]]' "$(track_entries)" "nothing is published on top of A"
 }
 
+# ---------------------------------------------------------------- on-site visit (ticket 09)
+
+# visit_config: the map, with the on-site tag the person configured (the phone tags the entry "presencial").
+visit_config() {
+  sync_config true
+  jq '.modality_tags = {remote: "remote", onsite: "presencial"}' "$CONFIG_FILE" >"$CONFIG_FILE.new" && mv "$CONFIG_FILE.new" "$CONFIG_FILE"
+}
+
+test_a_visit_still_open_at_resume_goes_to_review_once_and_is_never_touched() {
+  reset_sim
+  visit_config
+  sim __manual '{"project_id":22,"start":"2026-12-03T12:00:00Z","tags":["presencial"]}'  # 09:00 local, started on the phone
+  local before
+  before=$(sim_entries)
+  TRACK_NOW_T="$(tstamp 12:00:00)" run_in "$P/pradera" resume
+  assert_eq 1 "$RC" "resume refuses while the visit runs"
+  TRACK_NOW_T="$(tstamp 12:00:30)" run_in "$P/pradera" resume  # a new process, as after a restart
+  assert_eq 1 "$RC" "the second resume refuses the same way"
+  assert_eq '[["2026-12-03T12:00:00Z","2026-12-03T15:00:00Z","visit-exit"]]' "$(uncertain_q)" "one window, from arrival to the resume"
+  TRACK_NOW_T="$(tstamp 12:01:00)" run_in "$P/pradera" review
+  assert_eq 1 "$(grep -c '^pending ' "$OUT")" "track review lists a single pending item"
+  assert_eq "$before" "$(sim_entries)" "the visit keeps its ID, start and empty stop"
+  assert_eq '"manual"' "$(state_q .external.kind)" "the manual block persists"
+  assert_eq 0 "$(mutations)" "the CLI sent no mutation"
+
+  # A running timer tagged remote stays under the manual block and opens no visit review.
+  reset_sim
+  visit_config
+  closed_state 22 2026-12-03T12:00:00Z 2026-12-03T12:30:00Z
+  sim __manual '{"project_id":23,"start":"2026-12-03T13:00:00Z","tags":["remote"]}'
+  sync_at 09:40:00
+  assert_eq '"manual"' "$(state_q .external.kind)" "the remote timer set the block"
+  TRACK_NOW_T="$(tstamp 12:00:00)" run_in "$P/pradera" resume
+  assert_eq 1 "$RC" "resume refuses while the remote timer runs"
+  assert_eq '"manual"' "$(state_q .external.kind)" "the block stays"
+  assert_eq '[]' "$(state_q '.activity.uncertain // []')" "no visit review for a remote timer"
+}
+
+test_a12_a_visit_recorded_on_the_phone_blocks_local_time_until_exit_and_resume() {
+  reset_sim
+  visit_config
+  sim __manual '{"project_id":22,"start":"2026-12-03T12:00:00Z","stop":"2026-12-03T13:30:00Z","tags":["presencial"]}'  # 09:00-10:30
+  sim __manual '{"project_id":22,"start":"2026-12-03T13:45:00Z","tags":["presencial"]}'  # 10:45, still open
+  [[ ! -f "$STATE_FILE" ]] || fail "the local state must start empty"
+  TRACK_NOW_T="$(tstamp 10:50:00)" run_in "$P/pradera" status  # reads the timer
+  assert_eq 0 "$RC" "status"
+  assert_eq '"manual"' "$(state_q .external.kind)" "reading the visit sets the block"
+  sig 11:00:00 zsh command /dev/ttys053  # idle and sleep: a long silence, then late actions
+  sig 11:50:00 zsh command /dev/ttys053
+  sig 11:55:00 zsh command /dev/ttys053
+  no_interval || fail "local activity opened an interval during the visit"
+  sim __edit '{"id":2,"stop":"2026-12-03T15:00:00Z","duration":4500}'  # the phone ends the visit at 12:00
+  status_at 12:01:00
+  sig 12:10:00 zsh command /dev/ttys053
+  no_interval || fail "local activity opened an interval after the exit but before an explicit resume"
+  TRACK_NOW_T="$(tstamp 12:20:00)" run_in "$P/pradera" report espelho --client Pradera --day 2026-12-03
+  assert_eq 0 "$RC" "report"
+  assert_in "$OUT" "09:00:00-10:30:00  1h30m00s" "the mirror shows the first period"
+  assert_in "$OUT" "10:45:00-12:00:00  1h15m00s" "the mirror shows the second period"
+  assert_in "$OUT" "Subtotal presencial: 2h45m00s" "2h45m on site"
+  assert_in "$OUT" "Subtotal remoto: 0h00m00s" "no remote time"
+  assert_eq '[[1,"2026-12-03T12:00:00Z","2026-12-03T13:30:00Z"],[2,"2026-12-03T13:45:00Z","2026-12-03T15:00:00Z"]]' \
+    "$(sim_entries | jq -c '[.[] | [.id, .start, .stop]]')" "the log keeps both IDs and phone times"
+  assert_eq 0 "$(mutations)" "the CLI sent no mutation"
+  TRACK_NOW_T="$(tstamp 12:30:00)" run_in "$P/pradera" resume
+  assert_eq 0 "$RC" "the explicit resume after the exit"
+  sig 12:40:00 zsh command /dev/ttys053
+  sig 12:45:00 zsh command /dev/ttys053
+  ! no_interval || fail "local activity did not resume after the explicit resume"
+}
+
 test_no_automatic_put_or_delete_in_the_whole_suite() {
   [[ ! -s "$REQUEST_LOG.putdel" ]] || fail "automation sent a PUT or DELETE: $(<"$REQUEST_LOG.putdel")"
 }
@@ -1067,6 +1138,8 @@ run_test "crash before the POST, after the answer, and a kill mid-POST each leav
 run_test "a timer started by track is never billed twice by automatic activity inside it" test_activity_during_a_track_start_timer_is_never_billed_twice
 run_test "a pause suspends automatic intervals until resume, so the paused span is never published" test_a_paused_timer_suspends_automatic_intervals_until_resume
 run_test "a review confirmed inside a published entry is never published on top of it" test_a_review_confirmed_inside_a_published_entry_is_never_published_on_top_of_it
+run_test "ticket 09 a visit still open at resume goes to review once; the phone timer and the manual block stay" test_a_visit_still_open_at_resume_goes_to_review_once_and_is_never_touched
+run_test "A12 a visit read from the timer blocks local time until the exit is seen and resume is explicit" test_a12_a_visit_recorded_on_the_phone_blocks_local_time_until_exit_and_resume
 run_test "no automatic PUT or DELETE anywhere in the suite" test_no_automatic_put_or_delete_in_the_whole_suite
 
 printf '1..%s\n' "$TEST_NUMBER"

@@ -1853,6 +1853,11 @@ def cmd_status(cfg, args):
         print("timer: none running")
         return 0
     known = next((e for e in cfg["projects"] if e.get("project_id") == cur.get("project_id")), None)
+    if writing(cfg) and not owned(state, cur) and modality_of(cfg, cur)[0] == "onsite":
+        with state_lock():  # a visit on the phone owns the time: local activity stays closed until the exit and a resume
+            fresh = load_state()
+            block_manual(fresh, "an on-site visit is running")
+            save_state(fresh)
     label = "%s / %s" % (known["client"], known["project"]) if known else "project id %s" % cur.get("project_id")
     print("timer: running %s (%s, %s)" % (elapsed(cur["start"]), label,
                                            "started by track" if owned(state, cur) else "not started by track"))
@@ -1922,11 +1927,25 @@ def cmd_pause(cfg, args):
     return 0
 
 
+def flag_visit_exit(state, cur):
+    """A resume with a visit still open: its exit is unknown, so one review window per visit, never a second one."""
+    block_manual(state, "an on-site visit is running")
+    flagged = state.setdefault("visits_flagged", [])
+    start = parse_time(cur["start"])
+    if cur["id"] not in flagged and now() > start:
+        flagged.append(cur["id"])
+        window(state.setdefault("activity", {}), start, now(), "visit-exit", cur.get("project_id"))
+    save_state(state)
+
+
 def cmd_resume(cfg, args):
     prov, state = Provider(cfg), load_state()
     pause = state.get("manual_pause")
     cur = current_for_start(prov, state)
     if cur and not owned(state, cur):
+        if writing(cfg) and modality_of(cfg, cur)[0] == "onsite":
+            flag_visit_exit(state, cur)
+            raise Fail("an on-site visit is still open on the phone; its exit goes to track review, nothing was touched")
         raise Fail("a timer is running; resume leaves it alone and keeps the pause and the manual block")
     cleared = manual_block(state)
     if cleared:  # the person's intervention is over: automation may start intervals again
