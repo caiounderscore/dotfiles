@@ -1032,6 +1032,8 @@ def signal_action(ev, auto=True):
             pid = ev["pid"]
             if ev.get("doubt"):
                 note_candidate(act, t, pid, by, ev["doubt"])
+            elif by["source"] == "zsh":  # a submission cannot tell `cd` from work; only an independent signal proves it
+                note_candidate(act, t, pid, by, "generic shell submission")
             elif not auto and (act.get("interval") or {}).get("project_id") != pid:  # disabled: only the open interval goes on
                 note_candidate(act, t, pid, by, "automation disabled")
             elif act.get("focus_unreadable"):

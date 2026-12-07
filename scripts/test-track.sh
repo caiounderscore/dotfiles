@@ -452,6 +452,79 @@ EOF
   assert_in "$SOURCE_REPO/zsh/.zshrc" ".track-hooks.zsh" "the zsh config sources the hooks file"
 }
 
+# hook_nav TIME SUBDIR LINE: one submission in an interactive test Zsh sitting in SUBDIR, with the foreground tab the
+# same as the shell's. Only the hook runs; LINE is what preexec receives and the hook must never look at. The signal
+# is detached, so this waits until the stand-in binary has logged it.
+hook_nav() {
+  local done_before
+  done_before=$(wc -l <"$HOOK_NAV_LOG" | tr -d ' ')
+  HOME="$TEST_HOME" TRACK_NOW="$(tstamp "$1")" TRACK_TAB=/dev/ttys053 \
+    TRACK_FOREGROUND='{"status":"ok","tab":"/dev/ttys053"}' TRACK_API_BASE="$SIM_URL/api/v9" TRACK_SECURITY="$STUBS/security" \
+    TRACK_FOCUSBREAKS_DIR="$TEST_ROOT_REAL/no-focusbreaks" FAKE_SECURITY_LOG="$SECURITY_LOG" FAKE_TOKEN_FILE="$TOKEN_FILE" \
+    zsh -f -i -c "source '$HOOK_FILE'; add-zsh-hook -d zshexit _track_zshexit; cd '$P/pradera/$2'; _track_preexec '$3'" \
+    >"$OUT" 2>"$ERR" </dev/null || fail "hook shell failed"
+  for _ in $(seq 100); do [[ "$(wc -l <"$HOOK_NAV_LOG" | tr -d ' ')" -gt "$done_before" ]] && return 0; sleep 0.1; done
+  fail "the detached signal never finished"
+}
+
+test_ticket19_directory_navigation_never_counts_as_work() {
+  local sentinel=SYNTH_NAV_ARG_7c41e0 args="$TEST_ROOT_REAL/hook-nav.args"
+  HOOK_NAV_LOG="$TEST_ROOT_REAL/hook-nav.log"
+  : >"$HOOK_NAV_LOG"
+  : >"$args"
+  mkdir -p "$TEST_HOME/.local/bin"
+  # The stand-in for the installed binary: logs its arguments, runs the real CLI, then marks the signal as finished.
+  cat >"$TEST_HOME/.local/bin/track" <<EOF
+#!/usr/bin/env bash
+printf 'argv:%s\n' "\$*" >>"$args"
+"$TRACK_SOURCE" "\$@"
+printf 'done\n' >>"$HOOK_NAV_LOG"
+EOF
+  chmod +x "$TEST_HOME/.local/bin/track"
+  reset_sim
+  sync_config true
+
+  # Idle project: two moves between subfolders of one project at 09:00 and 09:05 confirm nothing.
+  hook_nav 09:00:00 nested "cd nested $sentinel"
+  hook_nav 09:05:00 nested/deep "cd deep $sentinel"
+  no_interval || fail "navigation opened an interval"
+  assert_eq null "$(state_q '.activity.closed // null')" "zero confirmed seconds"
+  status_at 09:06:00
+  assert_not_in "$OUT" "open:" "status shows no open interval"
+  assert_in "$OUT" "candidates: 2 with zero confirmed hours; latest: generic shell submission" "navigation is a candidate"
+
+  # Open interval whose last proven work was 08:59: navigation does not extend it past the idle limit.
+  reset_sim
+  sig 08:55:00 claude prompt /dev/ttys053
+  sig 08:59:00 claude prompt /dev/ttys053
+  hook_nav 09:00:00 nested "cd nested $sentinel"
+  hook_nav 09:05:00 nested/deep "cd deep $sentinel"
+  hook_nav 09:20:00 nested "cd nested $sentinel"
+  status_at 09:30:00
+  assert_eq '[["2026-12-03T11:55:00Z","2026-12-03T11:59:00Z"]]' "$(state_q '[.activity.closed[] | [.start, .end]]')" "the end stays at 08:59"
+
+  # `cd .` and `cd sub && make` are candidates; the start stays undetermined until an independent human signal.
+  reset_sim
+  hook_nav 09:05:00 nested "cd . $sentinel"
+  hook_nav 09:06:00 nested "cd deep && make $sentinel"
+  no_interval || fail "a generic submission opened an interval"
+  assert_eq '["generic shell submission","generic shell submission"]' "$(state_q '[.activity.candidates[].reason]')" "both are candidates"
+  sig 09:07:00 claude prompt /dev/ttys053
+  assert_eq '"2026-12-03T12:07:00Z"' "$(state_q .activity.interval.start)" "the independent signal opens the interval at 09:07"
+  status_at 09:08:00
+  assert_in "$OUT" "open: Pradera / Data Consulting since 09:07:00" "status previews the start"
+  assert_in "$OUT" "latest: generic shell submission" "status previews the candidate reason"
+
+  # The hook never reads the command text: the sentinel is nowhere.
+  assert_in "$args" "argv:signal --source zsh --kind command" "the hook did signal"
+  assert_not_in "$args" "$sentinel" "no argument sent to track holds the sentinel"
+  assert_eq 0 "$(grep -rlF -- "$sentinel" "$(dirname -- "$STATE_FILE")" | wc -l | tr -d ' ')" "no state or queue file holds it"
+  assert_not_in "$OUT" "$sentinel" "diagnostics"
+  assert_not_in "$ERR" "$sentinel" "diagnostics (stderr)"
+  assert_eq 0 "$(grep -cE 'BUFFER|history|\$\{?[@*]|\$\{?argv|preexec\(\) \{[^}]*\$1' "$HOOK_FILE" | tr -d ' ')" "the hook source reads no text"
+  rm -f "$TEST_HOME/.local/bin/track"
+}
+
 # ---------------------------------------------------------------- hook installation
 
 test_setup_hooks_previews_then_merges_idempotently() {
@@ -720,7 +793,7 @@ test_a09_manual_start_between_read_and_write_is_kept_and_blocks_until_resume() {
   # Restart and repeat the event: nothing is published, automation stays suspended.
   local requests
   requests=$(request_count)
-  sig 09:40:00 zsh command /dev/ttys053
+  sig 09:40:00 claude prompt /dev/ttys053
   no_interval || fail "a signal opened an interval during the manual block"
   sync_at 09:41:00
   assert_in "$OUT" "manual intervention detected" "sync says why it does nothing"
@@ -736,7 +809,7 @@ test_a09_manual_start_between_read_and_write_is_kept_and_blocks_until_resume() {
   run_in "$P/pradera" resume
   assert_eq 0 "$RC" "resume after the manual timer ended"
   assert_eq null "$(state_q '.external // null')" "track resume lifts the block"
-  sig 10:00:00 zsh command /dev/ttys053
+  sig 10:00:00 claude prompt /dev/ttys053
   no_interval && fail "automation resumed after track resume"
   assert_eq 1 "$(count_req POST)" "one POST"
 }
@@ -980,7 +1053,7 @@ test_activity_during_a_track_start_timer_is_never_billed_twice() {
   TRACK_NOW_T="$(tstamp 09:00:00)" run_in "$P/pradera" start
   assert_eq 0 "$RC" "start"
   local at
-  for at in 09:05:00 09:10:00 09:15:00 09:20:00 09:25:00 09:30:00; do sig "$at" zsh command /dev/ttys053; done
+  for at in 09:05:00 09:10:00 09:15:00 09:20:00 09:25:00 09:30:00; do sig "$at" claude prompt /dev/ttys053; done
   sync_at 10:00:00
   assert_eq 0 "$RC" "sync"
   assert_eq 1 "$(sim_entries | jq length)" "only the timer: the automatic interval inside it is not published"
@@ -994,8 +1067,8 @@ test_a_paused_timer_suspends_automatic_intervals_until_resume() {
   assert_eq 0 "$RC" "start"
   run_in "$P/pradera" pause
   assert_eq 0 "$RC" "pause"
-  sig 10:02:00 zsh command /dev/ttys053
-  sig 10:07:00 zsh command /dev/ttys053
+  sig 10:02:00 claude prompt /dev/ttys053
+  sig 10:07:00 claude prompt /dev/ttys053
   no_interval || fail "a signal opened an interval while paused"
   run_in "$P/pradera" resume
   assert_eq 0 "$RC" "resume"
@@ -1012,7 +1085,7 @@ test_a_review_confirmed_inside_a_published_entry_is_never_published_on_top_of_it
   assert_eq 1 "$(count_req POST)" "A is published"
   local at fg='{"status":"ok","tab":"/dev/ttys053"}'  # not `sig`: its checks reject a window inside a confirmed interval
   for at in 09:03:00 09:05:00; do
-    TRACK_NOW_T="$(tstamp "$at")" TRACK_TAB_T=/dev/ttys053 TRACK_FOREGROUND_T="$fg" run_in "$P/birchco" signal --source zsh --kind command
+    TRACK_NOW_T="$(tstamp "$at")" TRACK_TAB_T=/dev/ttys053 TRACK_FOREGROUND_T="$fg" run_in "$P/birchco" signal --source claude --kind prompt
   done
   assert_eq '[["2026-12-03T12:03:00Z","2026-12-03T12:05:00Z","clock"]]' "$(uncertain_q)" "late signals make a window inside A"
   local id
@@ -1080,13 +1153,13 @@ test_a12_a_visit_recorded_on_the_phone_blocks_local_time_until_exit_and_resume()
   TRACK_NOW_T="$(tstamp 10:50:00)" run_in "$P/pradera" status  # reads the timer
   assert_eq 0 "$RC" "status"
   assert_eq '"manual"' "$(state_q .external.kind)" "reading the visit sets the block"
-  sig 11:00:00 zsh command /dev/ttys053  # idle and sleep: a long silence, then late actions
-  sig 11:50:00 zsh command /dev/ttys053
-  sig 11:55:00 zsh command /dev/ttys053
+  sig 11:00:00 claude prompt /dev/ttys053  # idle and sleep: a long silence, then late actions
+  sig 11:50:00 claude prompt /dev/ttys053
+  sig 11:55:00 claude prompt /dev/ttys053
   no_interval || fail "local activity opened an interval during the visit"
   sim __edit '{"id":2,"stop":"2026-12-03T15:00:00Z","duration":4500}'  # the phone ends the visit at 12:00
   status_at 12:01:00
-  sig 12:10:00 zsh command /dev/ttys053
+  sig 12:10:00 claude prompt /dev/ttys053
   no_interval || fail "local activity opened an interval after the exit but before an explicit resume"
   TRACK_NOW_T="$(tstamp 12:20:00)" run_in "$P/pradera" report espelho --client Pradera --day 2026-12-03
   assert_eq 0 "$RC" "report"
@@ -1099,8 +1172,8 @@ test_a12_a_visit_recorded_on_the_phone_blocks_local_time_until_exit_and_resume()
   assert_eq 0 "$(mutations)" "the CLI sent no mutation"
   TRACK_NOW_T="$(tstamp 12:30:00)" run_in "$P/pradera" resume
   assert_eq 0 "$RC" "the explicit resume after the exit"
-  sig 12:40:00 zsh command /dev/ttys053
-  sig 12:45:00 zsh command /dev/ttys053
+  sig 12:40:00 claude prompt /dev/ttys053
+  sig 12:45:00 claude prompt /dev/ttys053
   ! no_interval || fail "local activity did not resume after the explicit resume"
 }
 
@@ -1130,12 +1203,12 @@ test_a_manual_timer_read_by_status_or_sync_blocks_even_with_an_empty_queue() {
 test_a_manual_timer_closes_the_local_interval_at_the_last_proven_signal() {
   reset_sim
   sync_config true
-  sig 09:00:00 zsh command /dev/ttys053
-  sig 09:05:00 zsh command /dev/ttys053
+  sig 09:00:00 claude prompt /dev/ttys053
+  sig 09:05:00 claude prompt /dev/ttys053
   sim __manual '{"project_id":22,"start":"2026-12-03T12:10:00Z"}'
   sync_at 09:12:00  # empty queue: the explicit command still reads the running timer
   assert_eq 0 "$RC" "sync"
-  sig 09:14:00 zsh command /dev/ttys053
+  sig 09:14:00 claude prompt /dev/ttys053
   no_interval || fail "a signal opened an interval after the manual timer was seen"
   assert_eq '[["2026-12-03T12:00:00Z","2026-12-03T12:05:00Z"]]' "$(state_q '[.activity.closed[] | [.start, .end]]')" \
     "the interval closed at the last proven signal, 09:05"
@@ -1143,12 +1216,12 @@ test_a_manual_timer_closes_the_local_interval_at_the_last_proven_signal() {
   assert_eq '"manual"' "$(state_q .external.kind)" "the block persists"
   sim __edit '{"id":1,"stop":"2026-12-03T12:25:00Z","duration":900}'  # the phone stops the timer
   status_at 09:30:00
-  sig 09:31:00 zsh command /dev/ttys053
+  sig 09:31:00 claude prompt /dev/ttys053
   no_interval || fail "automation resumed before track resume"
   assert_eq '"manual"' "$(state_q .external.kind)" "still blocked after the timer stopped"
   TRACK_NOW_T="$(tstamp 09:35:00)" run_in "$P/pradera" resume
   assert_eq 0 "$RC" "resume"
-  sig 09:36:00 zsh command /dev/ttys053
+  sig 09:36:00 claude prompt /dev/ttys053
   assert_eq '"2026-12-03T12:36:00Z"' "$(state_q .activity.interval.start)" "a new interval opens at the first action after resume"
   assert_eq 0 "$(mutations)" "no mutation"
 }
@@ -1232,6 +1305,7 @@ run_test "observation mode records zero provider mutations" test_observation_per
 run_test "failures are reported; the token stays out of output, state and arguments" test_failures_are_reported_and_token_never_leaks
 run_test "fix 7 corrupt state fails closed and state is written privately" test_state_is_never_guessed_and_is_written_privately
 run_test "A04 zsh hooks forward no command line, never block and cost nothing without the binary" test_zsh_hooks_never_forward_the_command_line_and_never_block
+run_test "ticket 19 directory navigation is a candidate, never work; only an independent signal opens the block" test_ticket19_directory_navigation_never_counts_as_work
 run_test "setup --hooks previews, then merges only track's entries idempotently with a backup" test_setup_hooks_previews_then_merges_idempotently
 run_test "review 9 overrides need test mode; the provider clock is real; the real-Mac default confirms nothing" test_review9_overrides_need_test_mode_and_the_provider_clock_is_real
 run_test "review 11 zsh hooks call only the installed binary" test_review11_zsh_hooks_call_only_the_installed_binary
