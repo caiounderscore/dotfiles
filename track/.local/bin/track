@@ -1573,7 +1573,17 @@ def reconcile_cycle(cfg, prov, ctx):
         body = new_entry(cfg, entry, start=utc(a), stop=utc(b), duration=int((b - a).total_seconds()))
         if live:
             # uncertain from the start: a kill between the send and its answer must never allow a second POST
-            commit(lambda st: st.setdefault("ops", {}).__setitem__(iid, {**body, "uncertain": True}))
+            held = []
+
+            def reserve(st):
+                if manual_block(st):  # a status or sync recorded a phone timer since the read: send nothing more
+                    held.append(True)
+                else:
+                    st.setdefault("ops", {})[iid] = {**body, "uncertain": True}
+            commit(reserve)
+            if held:
+                print("sync: a manual block was recorded meanwhile; nothing else is published in this cycle")
+                return
         crash_point("before_post")
 
         try:

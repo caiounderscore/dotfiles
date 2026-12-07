@@ -1363,6 +1363,41 @@ test_ticket10_an_orphan_only_explicit_sync_reads_the_timer_and_blocks() {
   assert_eq 0 "$(mutations)" "no mutation"
 }
 
+test_ticket10_a_block_recorded_before_the_reservation_stops_every_post() {
+  local snippet="$TEST_ROOT_REAL/reserve.py"
+  cat >"$snippet" <<'PY'
+import contextlib, importlib.machinery, importlib.util, sys
+from datetime import datetime, timezone
+loader = importlib.machinery.SourceFileLoader("track_cli", sys.argv[1])
+mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("track_cli", loader))
+loader.exec_module(mod)
+items = [{"project_id": 22, "start": "2026-12-03T12:00:00Z", "end": "2026-12-03T12:30:00Z", "reason": "pause"},
+         {"project_id": 22, "start": "2026-12-03T13:00:00Z", "end": "2026-12-03T13:30:00Z", "reason": "pause"}]
+for it in items:
+    it["iid"] = mod.iid_of(it)
+store = {"activity": {"closed": items}}
+sent = []
+
+class Prov:
+    def current(self): return None
+    def entries_window(self, a, b): return []
+
+def problem(cfg, prov, entry):  # a concurrent `status` records the phone timer right after the read
+    store["external"] = {"kind": "manual", "since": "2026-12-03T12:31:00Z", "reason": "a manual timer is running"}
+
+mod.state_lock = contextlib.nullcontext
+mod.load_state = lambda: store
+mod.save_state = lambda s: None
+mod.provider_now = lambda: datetime(2026, 12, 3, 12, 31, tzinfo=timezone.utc)
+mod.project_problem = problem
+mod.send = lambda *a, **k: sent.append(a) or {"id": 1}
+cfg = {"writing": True, "workspace_id": 1, "projects": [{"project_id": 22, "client_id": 12}]}
+mod.reconcile_cycle(cfg, Prov(), {})
+print(len(sent), len(store.get("ops") or {}))
+PY
+  assert_eq "0 0" "$(python3 -B -I "$snippet" "$TRACK_SOURCE" | tail -n 1)" "no POST and no reservation once a manual block exists"
+}
+
 test_an_unconfirmed_start_of_our_own_is_never_taken_for_a_manual_timer() {
   local cmd
   for cmd in status sync; do
@@ -1735,6 +1770,7 @@ run_test "review an unreadable orphan does not stop the pending from publishing"
 run_test "review an orphan read that hits the quota stops the cycle and records the wait" test_review_an_orphan_read_that_hits_the_quota_stops_the_cycle_and_records_the_wait
 run_test "ticket 10 observation with a queue records only the manual block" test_ticket10_observation_with_a_queue_records_only_the_manual_block
 run_test "ticket 10 an orphan-only explicit sync reads the timer and blocks" test_ticket10_an_orphan_only_explicit_sync_reads_the_timer_and_blocks
+run_test "ticket 10 a block recorded before the reservation stops every POST" test_ticket10_a_block_recorded_before_the_reservation_stops_every_post
 run_test "ticket 10 an unconfirmed start of our own is not a manual timer" test_an_unconfirmed_start_of_our_own_is_never_taken_for_a_manual_timer
 run_test "ticket 10 an unreachable provider on an empty explicit sync is reported, not remembered" test_an_unreachable_provider_on_an_empty_explicit_sync_is_reported_and_not_remembered
 run_test "ticket 21 add over an occupied period warns, and one confirmed request posts once" test_ticket21_add_over_an_occupied_period_warns_and_posts_once_when_confirmed
