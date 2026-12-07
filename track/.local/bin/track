@@ -1277,6 +1277,20 @@ def block_manual(state, why):
         end_block(state.setdefault("activity", {}), None, "manual", gap=True)  # the next signal opens a new interval
 
 
+def watch_timer(cfg, state, cur):
+    """A running timer track did not start owns the time: block local activity, closing the interval at its last proven
+    signal. `state` is what the caller read before the network call; a start by this CLI in between makes it stale."""
+    if (not cur or cur.get("stop") or cur.get("duration", -1) >= 0 or owned(state, cur)
+            or cur.get("created_with") == CREATED_WITH or cur.get("id") in known_ids(state)):
+        return
+    why = "an on-site visit is running" if modality_of(cfg, cur)[0] == "onsite" else "a manual timer is running"
+    with state_lock():
+        fresh = load_state()
+        if not owned(fresh, cur) and fresh.get("cli_timer") == state.get("cli_timer"):
+            block_manual(fresh, why)
+            save_state(fresh)
+
+
 def end_pause(state):
     """A start or stop ends a pause: its record, and the block `track pause` set (never one a manual entry set)."""
     if (state.get("external") or {}).get("reason") == "track pause":
@@ -1399,6 +1413,9 @@ def reconcile_cycle(cfg, prov, ctx):
     window_h = timedelta(hours=knob(cfg, "sync_recheck_hours", 24, 1, 720))
     recheck = [c for c in items if "sent" in c and sent_time(c) >= t - window_h]
     if not (pending or recheck):
+        if ctx.get("explicit"):  # an explicit sync still looks for a timer started elsewhere
+            watch_timer(cfg, state, prov.current())
+            ctx["reached"] = True
         return
     subjects = pending + recheck
     world, cur = read_world(prov, min(at(c["start"]) for c in subjects), max(at(c["end"]) for c in subjects))
@@ -1504,7 +1521,7 @@ def reconcile_cycle(cfg, prov, ctx):
 
 
 def sync_cycle(cfg, args):
-    live, prov, ctx = writing(cfg), Provider(cfg), {}
+    live, prov, ctx = writing(cfg), Provider(cfg), {"explicit": not args.auto}
     deadline = time.monotonic() + knob(cfg, "sync_budget_seconds", 120, 1, 3600)
     prov.deadline = deadline  # one overall bound: a slow server cannot hold the lock
     window_h = timedelta(hours=knob(cfg, "sync_recheck_hours", 24, 1, 720))
@@ -1853,13 +1870,7 @@ def cmd_status(cfg, args):
         print("timer: none running")
         return 0
     known = next((e for e in cfg["projects"] if e.get("project_id") == cur.get("project_id")), None)
-    if writing(cfg) and not owned(state, cur) and modality_of(cfg, cur)[0] == "onsite":
-        with state_lock():  # a visit on the phone owns the time: local activity stays closed until the exit and a resume
-            fresh = load_state()
-            # a resume that started its own timer after the read changed cli_timer: the read is stale, do not block
-            if not owned(fresh, cur) and fresh.get("cli_timer") == state.get("cli_timer"):
-                block_manual(fresh, "an on-site visit is running")
-                save_state(fresh)
+    watch_timer(cfg, state, cur)  # local activity stays closed until the timer ends and a resume
     label = "%s / %s" % (known["client"], known["project"]) if known else "project id %s" % cur.get("project_id")
     print("timer: running %s (%s, %s)" % (elapsed(cur["start"]), label,
                                            "started by track" if owned(state, cur) else "not started by track"))

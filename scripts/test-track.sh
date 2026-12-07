@@ -1103,6 +1103,76 @@ test_a12_a_visit_recorded_on_the_phone_blocks_local_time_until_exit_and_resume()
   ! no_interval || fail "local activity did not resume after the explicit resume"
 }
 
+# ---------------------------------------------------------------- manual timer outside the sync (ticket 10)
+
+# current_gets: GETs of the running-timer endpoint recorded by the simulator.
+current_gets() { jq -s '[.[] | select(.method == "GET" and (.path | endswith("/me/time_entries/current")))] | length' "$REQUEST_LOG"; }
+
+test_a_manual_timer_read_by_status_or_sync_blocks_even_with_an_empty_queue() {
+  local cmd n
+  for cmd in status sync; do
+    reset_sim
+    write_config false  # observation: the block is local state, never a provider mutation
+    sim __manual '{"project_id":22,"start":"2026-12-03T12:10:00Z"}'  # the phone, 09:10 local, same project
+    TRACK_NOW_T="$(tstamp 09:30:00)" run_in "$P/pradera" "$cmd"
+    assert_eq 0 "$RC" "$cmd"
+    assert_eq 1 "$(current_gets)" "$cmd reads the running timer once"
+    TRACK_NOW_T="$(tstamp 09:31:00)" run_in "$P/pradera" indicator
+    assert_in "$OUT" "manual timer" "the indicator after $cmd shows manual control"
+    n=$(request_count)
+    for _ in $(seq 10); do TRACK_NOW_T="$(tstamp 09:31:30)" run_in "$P/pradera" indicator; done
+    assert_eq "$n" "$(request_count)" "ten indicators make zero network calls"
+    assert_eq 0 "$(mutations)" "$cmd sent no mutation"
+  done
+}
+
+test_a_manual_timer_closes_the_local_interval_at_the_last_proven_signal() {
+  reset_sim
+  sync_config true
+  sig 09:00:00 zsh command /dev/ttys053
+  sig 09:05:00 zsh command /dev/ttys053
+  sim __manual '{"project_id":22,"start":"2026-12-03T12:10:00Z"}'
+  sync_at 09:12:00  # empty queue: the explicit command still reads the running timer
+  assert_eq 0 "$RC" "sync"
+  sig 09:14:00 zsh command /dev/ttys053
+  no_interval || fail "a signal opened an interval after the manual timer was seen"
+  assert_eq '[["2026-12-03T12:00:00Z","2026-12-03T12:05:00Z"]]' "$(state_q '[.activity.closed[] | [.start, .end]]')" \
+    "the interval closed at the last proven signal, 09:05"
+  status_at 09:15:00  # a new process: the block survives the restart
+  assert_eq '"manual"' "$(state_q .external.kind)" "the block persists"
+  sim __edit '{"id":1,"stop":"2026-12-03T12:25:00Z","duration":900}'  # the phone stops the timer
+  status_at 09:30:00
+  sig 09:31:00 zsh command /dev/ttys053
+  no_interval || fail "automation resumed before track resume"
+  assert_eq '"manual"' "$(state_q .external.kind)" "still blocked after the timer stopped"
+  TRACK_NOW_T="$(tstamp 09:35:00)" run_in "$P/pradera" resume
+  assert_eq 0 "$RC" "resume"
+  sig 09:36:00 zsh command /dev/ttys053
+  assert_eq '"2026-12-03T12:36:00Z"' "$(state_q .activity.interval.start)" "a new interval opens at the first action after resume"
+  assert_eq 0 "$(mutations)" "no mutation"
+}
+
+test_a_manual_block_survives_a_failed_read_and_a_quota_wait_costs_no_request() {
+  reset_sim
+  sync_config true
+  sim __manual '{"project_id":22,"start":"2026-12-03T12:10:00Z"}'
+  status_at 09:12:00
+  assert_eq '"manual"' "$(state_q .external.kind)" "blocked"
+  sim "__fail?code=0"
+  status_at 09:20:00
+  assert_in "$OUT" "timer: unavailable" "the diagnostic reports the failed read"
+  assert_eq '"manual"' "$(state_q .external.kind)" "the block stays"
+  assert_eq 0 "$(count_req POST)" "no POST"
+  sim "__fail?code=402&reset=60"
+  status_at 09:21:00  # a 402: the wait is recorded
+  sim "__fail?code=off"
+  : >"$REQUEST_LOG"
+  status_at 09:21:30
+  sync_at 09:21:40
+  assert_eq 0 "$(request_count)" "inside the quota wait there is no request"
+  assert_eq '"manual"' "$(state_q .external.kind)" "the block stays"
+}
+
 test_no_automatic_put_or_delete_in_the_whole_suite() {
   [[ ! -s "$REQUEST_LOG.putdel" ]] || fail "automation sent a PUT or DELETE: $(<"$REQUEST_LOG.putdel")"
 }
@@ -1150,6 +1220,9 @@ run_test "a pause suspends automatic intervals until resume, so the paused span 
 run_test "a review confirmed inside a published entry is never published on top of it" test_a_review_confirmed_inside_a_published_entry_is_never_published_on_top_of_it
 run_test "ticket 09 a visit still open at resume goes to review once; the phone timer and the manual block stay" test_a_visit_still_open_at_resume_goes_to_review_once_and_is_never_touched
 run_test "A12 a visit read from the timer blocks local time until the exit is seen and resume is explicit" test_a12_a_visit_recorded_on_the_phone_blocks_local_time_until_exit_and_resume
+run_test "ticket 10 a manual timer read by status or sync blocks the indicator even with an empty queue" test_a_manual_timer_read_by_status_or_sync_blocks_even_with_an_empty_queue
+run_test "ticket 10 a manual timer closes the local interval at the last proven signal; resume opens a new one" test_a_manual_timer_closes_the_local_interval_at_the_last_proven_signal
+run_test "ticket 10 a failed read keeps the block and a quota wait makes no request" test_a_manual_block_survives_a_failed_read_and_a_quota_wait_costs_no_request
 run_test "no automatic PUT or DELETE anywhere in the suite" test_no_automatic_put_or_delete_in_the_whole_suite
 
 printf '1..%s\n' "$TEST_NUMBER"
