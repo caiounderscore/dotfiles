@@ -1352,6 +1352,18 @@ test_ticket21_a_running_timer_conflicts_and_a_changed_conflict_set_is_presented_
   assert_eq '[1,"2026-11-20T00:00:00Z",null]' "$(sim_entries | jq -c '.[0] | [.id, .start, .stop]')" "the running timer is untouched"
 }
 
+test_ticket21_a_running_timer_without_an_id_still_gets_a_normal_warning() {
+  reset_sim
+  write_config true
+  sim __manual '{"project_id":25,"start":"2026-11-20T00:00:00Z","noid":true}'
+  manual_entry 25 2026-12-03T12:15:00Z 2026-12-03T12:45:00Z
+  run_in "$P/pradera" "${ADD_9H[@]}"
+  [[ $RC -eq 1 ]] || fail "the overlap must fail cleanly"
+  assert_not_in "$ERR" "Traceback" "no traceback"
+  assert_in "$ERR" "confirm-overlap" "the warning offers the confirmation"
+  assert_eq 0 "$(mutations)" "no POST"
+}
+
 test_ticket21_touching_entries_are_free_and_unreadable_history_or_observation_never_post() {
   reset_sim
   write_config true
@@ -1441,6 +1453,7 @@ run_test "ticket 10 an unreachable provider on an empty explicit sync is reporte
 run_test "ticket 21 add over an occupied period warns, and one confirmed request posts once" test_ticket21_add_over_an_occupied_period_warns_and_posts_once_when_confirmed
 run_test "ticket 21 an entry that began before the old margin is a conflict" test_ticket21_an_entry_that_began_before_the_old_margin_is_a_conflict
 run_test "ticket 21 a running timer conflicts and a changed conflict set is presented again" test_ticket21_a_running_timer_conflicts_and_a_changed_conflict_set_is_presented_again
+run_test "ticket 21 a running timer without an id still gets a normal warning" test_ticket21_a_running_timer_without_an_id_still_gets_a_normal_warning
 run_test "ticket 21 touching entries are free; unreadable history and observation never post" test_ticket21_touching_entries_are_free_and_unreadable_history_or_observation_never_post
 run_test "no automatic PUT or DELETE anywhere in the suite" test_no_automatic_put_or_delete_in_the_whole_suite
 
