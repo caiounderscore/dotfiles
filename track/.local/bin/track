@@ -1856,8 +1856,10 @@ def cmd_status(cfg, args):
     if writing(cfg) and not owned(state, cur) and modality_of(cfg, cur)[0] == "onsite":
         with state_lock():  # a visit on the phone owns the time: local activity stays closed until the exit and a resume
             fresh = load_state()
-            block_manual(fresh, "an on-site visit is running")
-            save_state(fresh)
+            # a resume that started its own timer after the read changed cli_timer: the read is stale, do not block
+            if not owned(fresh, cur) and fresh.get("cli_timer") == state.get("cli_timer"):
+                block_manual(fresh, "an on-site visit is running")
+                save_state(fresh)
     label = "%s / %s" % (known["client"], known["project"]) if known else "project id %s" % cur.get("project_id")
     print("timer: running %s (%s, %s)" % (elapsed(cur["start"]), label,
                                            "started by track" if owned(state, cur) else "not started by track"))
@@ -1931,9 +1933,10 @@ def flag_visit_exit(state, cur):
     """A resume with a visit still open: its exit is unknown, so one review window per visit, never a second one."""
     block_manual(state, "an on-site visit is running")
     flagged = state.setdefault("visits_flagged", [])
-    start = parse_time(cur["start"])
-    if cur["id"] not in flagged and now() > start:
-        flagged.append(cur["id"])
+    start, vid = parse_time(cur["start"]), cur.get("id")
+    if vid is not None and vid not in flagged and now() > start:
+        flagged.append(vid)
+        del flagged[:-200]
         window(state.setdefault("activity", {}), start, now(), "visit-exit", cur.get("project_id"))
     save_state(state)
 

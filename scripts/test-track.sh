@@ -1058,6 +1058,16 @@ test_a_visit_still_open_at_resume_goes_to_review_once_and_is_never_touched() {
   assert_eq 1 "$RC" "resume refuses while the remote timer runs"
   assert_eq '"manual"' "$(state_q .external.kind)" "the block stays"
   assert_eq '[]' "$(state_q '.activity.uncertain // []')" "no visit review for a remote timer"
+
+  # A visit the provider shows without an ID is refused and blocked, but never reviewed or deduplicated.
+  reset_sim
+  visit_config
+  sim __manual '{"project_id":22,"start":"2026-12-03T12:00:00Z","tags":["presencial"],"noid":true}'
+  TRACK_NOW_T="$(tstamp 12:00:00)" run_in "$P/pradera" resume
+  assert_eq 1 "$RC" "resume refuses a visit without an ID"
+  assert_eq '"manual"' "$(state_q .external.kind)" "the block is set"
+  assert_eq '[]' "$(state_q '.activity.uncertain // []')" "no review without an ID"
+  assert_eq '[]' "$(state_q '.visits_flagged')" "nothing is remembered"
 }
 
 test_a12_a_visit_recorded_on_the_phone_blocks_local_time_until_exit_and_resume() {
