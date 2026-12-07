@@ -1562,6 +1562,12 @@ test_ticket23_correcting_the_automatic_entry_does_not_discount_twice() {
   assert_eq 1 "$(count_req POST)" "the CLI posted once"
 }
 
+test_ticket23_extending_the_manual_entry_holds_only_the_current_intersection() {
+  overlap_discarded
+  sim __edit '{"id":2,"start":"2026-12-03T12:10:00Z","duration":1800}'  # the person extends the phone entry to 09:10-09:40
+  confirmed_totals 10:00:00 "0h40m00s" 'R$ 80,00' "after extending the manual entry"
+}
+
 # orphan_state START END: a window in review and the unanswered attempt of that interval (project 22), plus an interval to publish.
 orphan_state() {
   write_state "$(jq -nc --arg a "$1" --arg b "$2" '{activity: {closed: [{project_id: 22, start: "2026-12-03T12:00:00Z", end: "2026-12-03T12:30:00Z", reason: "pause"}],
@@ -1685,6 +1691,7 @@ run_test "ticket 23 correcting the automatic entry does not discount twice" test
 run_test "ticket 23 an old unanswered attempt is read apart and a discard ends it" test_ticket23_an_old_unanswered_attempt_is_read_apart_and_discard_ends_it
 run_test "ticket 23 adopting twice never duplicates the interval" test_ticket23_adopting_twice_never_duplicates_the_interval
 run_test "ticket 23 a moved manual entry holds only the time it still crosses" test_ticket23_a_moved_manual_entry_holds_only_the_time_it_still_crosses
+run_test "ticket 23 extending the manual entry holds only the current intersection" test_ticket23_extending_the_manual_entry_holds_only_the_current_intersection
 run_test "ticket 23 a discarded overlap is not a local estimate in the allowance" test_ticket23_a_discarded_overlap_is_not_a_local_estimate_in_the_allowance
 run_test "no automatic PUT or DELETE anywhere in the suite" test_no_automatic_put_or_delete_in_the_whole_suite
 

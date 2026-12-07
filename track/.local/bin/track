@@ -2199,19 +2199,21 @@ def rate_for(cfg, client_id, modality, day):
 
 def held_spans(state, entries=()):
     """{published entry id: contested spans} of the review windows that keep one: that time is not yet confirmed.
-    A discarded window keeps its spans (state["discarded"]) for as long as another entry in `entries` still overlaps them."""
+    A discarded window holds (state["discarded"]) what the published entry CURRENTLY shares with the other entries in
+    `entries`: the stored contested spans are only the review's snapshot, so an edit of either entry moves the hold."""
     spans = {w["sent"]: [(at(x), at(y)) for x, y in w["contested"]]
              for w in (state.get("activity") or {}).get("uncertain", []) if w.get("sent") is not None and w.get("contested")}
+    spanned = []
+    for e in entries:
+        try:
+            spanned.append((e.get("id"), *span(e)))
+        except Fail:
+            continue
     for w in state.get("discarded") or []:  # shortcut: never purged, an entry per discard; prune past 200 discards
-        for x, y in w["contested"]:
-            a, b = at(x), at(y)
-            for e in entries:
-                try:
-                    c, d = span(e)
-                except Fail:
-                    continue
-                if e.get("id") != w["sent"] and c < b and d > a:
-                    spans.setdefault(w["sent"], []).append((max(a, c), min(b, d)))
+        own = next(((c, d) for i, c, d in spanned if i == w["sent"]), None)
+        for i, c, d in spanned if own else ():
+            if i != w["sent"] and c < own[1] and d > own[0]:
+                spans.setdefault(w["sent"], []).append((max(own[0], c), min(own[1], d)))
     return spans
 
 
