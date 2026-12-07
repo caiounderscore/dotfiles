@@ -1423,12 +1423,19 @@ test_ticket23_a_post_without_an_answer_keeps_its_identity_through_a_review() {
   local id
   id=$(review_id_q)
   TRACK_NOW_T="$(tstamp 09:35:00)" run_in "$P/pradera" review "$id" --confirm "Data Consulting"
+  assert_eq 1 "$RC" "confirming the window is refused while the attempt is uncertain"
+  assert_in "$ERR" "unanswered" "the refusal names the uncertain attempt"
   assert_eq 1 "$(count_req POST)" "confirming the window cannot send a second POST while the attempt is uncertain"
   run_in "$P/pradera" review
   assert_in "$OUT" "publish unconfirmed" "review exposes the uncertainty"
   assert_eq 1 "$(state_q '.ops | length')" "the attempt keeps its identity"
-  TRACK_NOW_T="$(tstamp 09:36:00)" run_in "$P/pradera" review "$id" --confirm "Data Consulting"
-  assert_eq 1 "$(count_req POST)" "a second confirmation sends nothing either"
+  TRACK_NOW_T="$(tstamp 09:36:00)" run_in "$P/pradera" review "$id" --part "Data Consulting" 09:00 09:10
+  assert_eq 1 "$RC" "a part decision is refused too"
+  assert_eq 1 "$(count_req POST)" "a second decision sends nothing either"
+  run_in "$P/pradera" add --start 2026-12-03T09:10:00-03:00 --stop 2026-12-03T09:20:00-03:00 --confirm-overlap deadbeef
+  assert_eq 1 "$RC" "add over the uncertain interval is refused"
+  assert_in "$ERR" "unanswered" "add names the uncertain attempt"
+  assert_eq 1 "$(count_req POST)" "add sent nothing"
 
   sim __unhide
   sync_at 09:40:00
@@ -1468,13 +1475,13 @@ overlap_discarded() {
     "$CONFIG_FILE" >"$CONFIG_FILE.new" && mv "$CONFIG_FILE.new" "$CONFIG_FILE"
   closed_state 21 2026-12-03T12:00:00Z 2026-12-03T12:30:00Z
   sync_at 09:31:00
-  sim __manual '{"project_id":21,"start":"2026-12-03T12:20:00Z","stop":"2026-12-03T12:40:00Z","tags":["remote"]}'
+  sim __manual "{\"project_id\":${1:-21},\"start\":\"2026-12-03T12:20:00Z\",\"stop\":\"2026-12-03T12:40:00Z\",\"tags\":[\"remote\"]}"
   sync_at 09:45:00
   assert_eq 1 "$(state_q '.activity.uncertain | length')" "the overlap is in review"
-  confirmed_totals 09:46:00 "0h40m00s" 'R$ 80,00' "before the decision"
+  [[ -n "${1:-}" ]] || confirmed_totals 09:46:00 "0h40m00s" 'R$ 80,00' "before the decision"
   TRACK_NOW_T="$(tstamp 09:50:00)" run_in "$P/pradera" review "$(review_id_q)" --discard
   assert_eq 0 "$RC" "discard"
-  confirmed_totals 09:51:00 "0h40m00s" 'R$ 80,00' "after the discard"
+  [[ -n "${1:-}" ]] || confirmed_totals 09:51:00 "0h40m00s" 'R$ 80,00' "after the discard"
 }
 
 test_ticket23_a_discarded_overlap_stays_out_of_the_totals_after_a_restart_and_the_recheck_window() {
@@ -1493,6 +1500,60 @@ test_ticket23_correcting_the_automatic_entry_does_not_discount_twice() {
   assert_eq 1 "$(wc -l <"$REQUEST_LOG.person" | tr -d ' ')" "the log records the person's edit"
   assert_eq 000 "$(count_req PUT)$(count_req PATCH)$(count_req DELETE)" "the CLI never changed a published entry"
   assert_eq 1 "$(count_req POST)" "the CLI posted once"
+}
+
+# orphan_state START END: a window in review and the unanswered attempt of that interval (project 22), plus an interval to publish.
+orphan_state() {
+  write_state "$(jq -nc --arg a "$1" --arg b "$2" '{activity: {closed: [{project_id: 22, start: "2026-12-03T12:00:00Z", end: "2026-12-03T12:30:00Z", reason: "pause"}],
+    uncertain: [{project_id: 22, start: $a, end: $b, reason: "publish unconfirmed (no answer, entry not found); check Toggl", other_project_ids: []}]},
+    ops: {orphan: {project_id: 22, start: $a, stop: $b, uncertain: true, created_with: "dotfiles-track"}}}')"
+}
+
+test_ticket23_an_old_unanswered_attempt_is_read_apart_and_discard_ends_it() {
+  reset_sim
+  sync_config true
+  orphan_state 2026-11-12T12:00:00Z 2026-11-12T12:30:00Z
+  sync_at 09:31:00
+  assert_eq 0 "$RC" "sync"
+  assert_eq 1 "$(jq -s '[.[] | select(.method == "GET" and (.path | contains("start_date=2026-11-12T12%3A00%3A00Z&end_date=2026-11-12T12%3A30%3A00Z")))] | length' "$REQUEST_LOG")" \
+    "the old attempt has its own short read"
+  assert_eq 1 "$(jq -s '[.[] | select(.method == "GET" and (.path | contains("start_date=2026-11-26T12%3A00%3A00Z")))] | length' "$REQUEST_LOG")" \
+    "the main read does not reach back to it"
+  assert_eq 1 "$(count_req POST)" "the pending interval is published"
+  : >"$REQUEST_LOG"
+  TRACK_NOW_T="$(tstamp 09:40:00)" run_in "$P/pradera" review "$(review_id_q)" --discard
+  assert_eq 0 "$RC" "discard"
+  assert_eq '{}' "$(state_q '.ops // {}')" "the person's decision ends the attempt"
+  sync_at 09:50:00
+  assert_eq 0 "$(jq -s '[.[] | select(.path | contains("2026-11-12"))] | length' "$REQUEST_LOG")" "the attempt is not read again"
+}
+
+test_ticket23_adopting_twice_never_duplicates_the_interval() {
+  local snippet="$TEST_ROOT_REAL/adopt.py"
+  cat >"$snippet" <<'PY'
+import importlib.machinery, importlib.util, sys
+loader = importlib.machinery.SourceFileLoader("track_cli", sys.argv[1])
+mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("track_cli", loader))
+loader.exec_module(mod)
+op = {"project_id": 22, "start": "2026-12-03T12:00:00Z", "stop": "2026-12-03T12:30:00Z"}
+state = {"activity": {"closed": [], "uncertain": []}, "ops": {"i": dict(op, uncertain=True)}}
+mod.adopt(state, "i", op, 41)
+mod.adopt(state, "i", op, 41)
+print(len(state["activity"]["closed"]), state["activity"]["closed"][0]["sent"])
+PY
+  assert_eq "1 41" "$(python3 -B -I "$snippet" "$TRACK_SOURCE")" "one interval, published as 41"
+}
+
+test_ticket23_a_moved_manual_entry_holds_only_the_time_it_still_crosses() {
+  overlap_discarded
+  sim __edit '{"id":2,"start":"2026-12-03T12:25:00Z","duration":900}'  # the person moves the phone entry to 09:25-09:40
+  confirmed_totals 10:00:00 "0h40m00s" 'R$ 80,00' "after moving the manual entry"
+}
+
+test_ticket23_a_discarded_overlap_is_not_a_local_estimate_in_the_allowance() {
+  overlap_discarded 22  # the overlapping phone entry belongs to another client: it never covers the estimate
+  TRACK_NOW_T="$(tstamp 09:52:00)" run_in "$P/pradera" allowance --client Oakteam --month 2026-12
+  assert_not_in "$OUT" "Estimativa local" "the discarded time is not estimated"
 }
 
 test_no_automatic_put_or_delete_in_the_whole_suite() {
@@ -1557,6 +1618,10 @@ run_test "ticket 21 touching entries are free; unreadable history and observatio
 run_test "ticket 23 a POST without an answer keeps its identity through a review; a 429 before the write still retries" test_ticket23_a_post_without_an_answer_keeps_its_identity_through_a_review
 run_test "ticket 23 a discarded overlap stays out of the totals after a restart and the re-check window" test_ticket23_a_discarded_overlap_stays_out_of_the_totals_after_a_restart_and_the_recheck_window
 run_test "ticket 23 correcting the automatic entry does not discount twice" test_ticket23_correcting_the_automatic_entry_does_not_discount_twice
+run_test "ticket 23 an old unanswered attempt is read apart and a discard ends it" test_ticket23_an_old_unanswered_attempt_is_read_apart_and_discard_ends_it
+run_test "ticket 23 adopting twice never duplicates the interval" test_ticket23_adopting_twice_never_duplicates_the_interval
+run_test "ticket 23 a moved manual entry holds only the time it still crosses" test_ticket23_a_moved_manual_entry_holds_only_the_time_it_still_crosses
+run_test "ticket 23 a discarded overlap is not a local estimate in the allowance" test_ticket23_a_discarded_overlap_is_not_a_local_estimate_in_the_allowance
 run_test "no automatic PUT or DELETE anywhere in the suite" test_no_automatic_put_or_delete_in_the_whole_suite
 
 printf '1..%s\n' "$TEST_NUMBER"
