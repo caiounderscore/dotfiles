@@ -1288,17 +1288,27 @@ def block_manual(state, why):
         end_block(state.setdefault("activity", {}), None, "manual", gap=True)  # the next signal opens a new interval
 
 
+def foreign_timer(state, cur):
+    """Whether the running timer `cur` is one track did not start (nor sent): it owns the time."""
+    return bool(cur and not cur.get("stop") and cur.get("duration", -1) < 0 and not owned(state, cur)
+                and cur.get("created_with") != CREATED_WITH and cur.get("id") not in known_ids(state)
+                and not sent_by_us(cur, state.get("pending")))
+
+
+def foreign_why(cfg, cur):
+    return "an on-site visit is running" if modality_of(cfg, cur)[0] == "onsite" else "a manual timer is running"
+
+
 def watch_timer(cfg, state, cur):
     """A running timer track did not start owns the time: block local activity, closing the interval at its last proven
     signal. `state` is what the caller read before the network call; a start by this CLI in between makes it stale."""
-    if (not cur or cur.get("stop") or cur.get("duration", -1) >= 0 or owned(state, cur)
-            or cur.get("created_with") == CREATED_WITH or cur.get("id") in known_ids(state)
-            or sent_by_us(cur, state.get("pending"))):
+    if not foreign_timer(state, cur):
         return
-    why = "an on-site visit is running" if modality_of(cfg, cur)[0] == "onsite" else "a manual timer is running"
+    why = foreign_why(cfg, cur)
     with state_lock():
         fresh = load_state()
-        if not owned(fresh, cur) and fresh.get("cli_timer") == state.get("cli_timer"):
+        if (not owned(fresh, cur) and not sent_by_us(cur, fresh.get("pending"))
+                and fresh.get("cli_timer") == state.get("cli_timer")):
             block_manual(fresh, why)
             save_state(fresh)
 
@@ -1441,7 +1451,7 @@ def reconcile_cycle(cfg, prov, ctx):
     pending = sorted((c for c in items if "sent" not in c), key=lambda c: c["start"])
     window_h = timedelta(hours=knob(cfg, "sync_recheck_hours", 24, 1, 720))
     recheck = [c for c in items if "sent" in c and sent_time(c) >= t - window_h]
-    # shortcut: an unanswered attempt with no entry stays until one shows up, never timed out; add an expiry if it piles up
+    # shortcut: an unanswered attempt with no entry stays until one shows up, never timed out; add an expiry past 20 attempts
     orphans = {i: o for i, o in (state.get("ops") or {}).items()
                if o.get("uncertain") and i not in {c.get("iid") or iid_of(c) for c in items}}
     if not (pending or recheck or orphans):
@@ -1466,10 +1476,11 @@ def reconcile_cycle(cfg, prov, ctx):
         return [(*span(e), e.get("created_with") != CREATED_WITH) for e in world
                 if e.get("id") != own and span(e)[0] < b and span(e)[1] > a]
 
-    if isinstance(cur, dict) and not cur.get("stop") and cur.get("id") not in ids and cur.get("created_with") != CREATED_WITH:
-        changes.append(lambda st: block_manual(st, "a manual timer is running"))
+    if foreign_timer(state, cur):
+        why = foreign_why(cfg, cur)
+        changes.append(lambda st: block_manual(st, why))
         blocked = True
-        print("sync: a manual timer is running; automation is suspended until track resume")
+        print("sync: %s; automation is suspended until track resume" % why)
 
     for s in recheck:  # published entries are compared with exactly what was sent, and never touched
         a, b = at(s["start"]), at(s["end"])
@@ -1494,7 +1505,12 @@ def reconcile_cycle(cfg, prov, ctx):
                      and span(e) == want), None)
 
     for iid, op in orphans.items():  # its interval is in review: the entry, once visible, settles the attempt
-        found = lookup(op, [e for e in prov.entries_window(at(op["start"]), at(op["stop"])) if not e.get("server_deleted_at")])
+        try:
+            rows = [e for e in prov.entries_window(at(op["start"]), at(op["stop"])) if not e.get("server_deleted_at")]
+        except Fail as err:  # one unreadable attempt never holds back the normal pending; it is tried again next time
+            print("sync: the entry of an unanswered request could not be read (%s); tried again next sync" % clean(err))
+            continue
+        found = lookup(op, rows)
         ctx["reached"] = True
         if found:
             ids.add(found["id"])
@@ -1508,7 +1524,7 @@ def reconcile_cycle(cfg, prov, ctx):
         found = lookup(op) if op else None
         if not found and op and op.get("uncertain"):  # no answer was seen and the exact entry is gone: never POST again
             changes.append(lambda st, it=it: to_review(st, find_closed(st, it["iid"]), it["start"], it["end"],
-                                                       "publish unconfirmed (no answer, entry not found); check Toggl", True))
+                                                       "publish unconfirmed (no answer, entry not found); check Toggl", keep_op=True))
             print("sync: an unanswered request left no matching entry; the interval goes to review, check Toggl")
             continue
         if found:
@@ -2012,7 +2028,7 @@ def cmd_resume(cfg, args):
     pause = state.get("manual_pause")
     cur = current_for_start(prov, state)
     if cur and not owned(state, cur):
-        if writing(cfg) and modality_of(cfg, cur)[0] == "onsite":
+        if modality_of(cfg, cur)[0] == "onsite":  # local state only, so observation mode records it too
             flag_visit_exit(state, cur)
             raise Fail("an on-site visit is still open on the phone; its exit goes to track review, nothing was touched")
         raise Fail("a timer is running; resume leaves it alone and keeps the pause and the manual block")
@@ -2079,7 +2095,7 @@ def cmd_add(cfg, args):
                 and span(e) == (start, stop)):
             print("entry already exists; nothing to do")
             return 0
-    taken = [(e, *span(e)) for e in world if span(e)[0] < stop and span(e)[1] > start]
+    taken = [(e, *s) for e in world if (s := span(e))[0] < stop and s[1] > start]
     if taken:
         # The confirmation names the requested bounds and exactly these entries: any other conflict set asks again.
         token = hashlib.sha256(("%s|%s|%s|%s" % (entry["project_id"], utc(start), utc(stop), sorted(
@@ -2186,7 +2202,7 @@ def held_spans(state, entries=()):
     A discarded window keeps its spans (state["discarded"]) for as long as another entry in `entries` still overlaps them."""
     spans = {w["sent"]: [(at(x), at(y)) for x, y in w["contested"]]
              for w in (state.get("activity") or {}).get("uncertain", []) if w.get("sent") is not None and w.get("contested")}
-    for w in state.get("discarded") or []:  # shortcut: never purged, an entry per discard; prune if the list ever grows
+    for w in state.get("discarded") or []:  # shortcut: never purged, an entry per discard; prune past 200 discards
         for x, y in w["contested"]:
             a, b = at(x), at(y)
             for e in entries:

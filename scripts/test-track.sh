@@ -154,7 +154,7 @@ class H(BaseHTTPRequestHandler):
         elif path == "/__failpost": st["failpost"] = True
         elif path == "/__postlag": st["postlag"] = float(q["s"][0])  # the entry is recorded, the answer comes late
         elif path == "/__fail":  # every request fails: code 0 drops the connection; n limits how many; reset is the 402 header
-            st["fail"] = None if q["code"][0] == "off" else dict(code=int(q["code"][0]), n=int(q.get("n", ["-1"])[0]),
+            st["fail"] = None if q["code"][0] == "off" else dict(code=int(q["code"][0]), n=int(q.get("n", ["-1"])[0]), skip=int(q.get("skip", ["0"])[0]),
                                                                  reset=q.get("reset", ["60"])[0],
                                                                  methods=set(filter(None, q.get("methods", [""])[0].split(","))))
         elif path == "/__hide": st["hide"].add(int(q["id"][0]))  # the entry exists but no read lists it yet
@@ -182,6 +182,8 @@ class H(BaseHTTPRequestHandler):
         if method in ("PUT", "DELETE"):  # never truncated: the suite asserts automation never sends these
             with open(LOG + ".putdel", "a") as fh: fh.write(method + " " + self.path + "\n")
         f = st["fail"]
+        if f and f["skip"] > 0 and (not f["methods"] or method in f["methods"]):
+            f["skip"] -= 1; f = None  # let the first matching requests through
         if f and f["n"] != 0 and (not f["methods"] or method in f["methods"]):
             f["n"] -= 1
             if f["code"] == 0: self.close_connection = True; return  # the connection drops with no answer
@@ -1120,7 +1122,7 @@ test_a_review_confirmed_inside_a_published_entry_is_never_published_on_top_of_it
 
 # visit_config: the map, with the on-site tag the person configured (the phone tags the entry "presencial").
 visit_config() {
-  sync_config true
+  sync_config "${1:-true}"
   jq '.modality_tags = {remote: "remote", onsite: "presencial"}' "$CONFIG_FILE" >"$CONFIG_FILE.new" && mv "$CONFIG_FILE.new" "$CONFIG_FILE"
 }
 
@@ -1265,6 +1267,64 @@ test_a_manual_block_survives_a_failed_read_and_a_quota_wait_costs_no_request() {
   sync_at 09:21:40
   assert_eq 0 "$(request_count)" "inside the quota wait there is no request"
   assert_eq '"manual"' "$(state_q .external.kind)" "the block stays"
+}
+
+test_review_a_visit_open_at_resume_is_reviewed_in_observation_with_zero_mutation() {
+  reset_sim
+  visit_config false  # the Mac runs in observation: the pending is local state only
+  sim __manual '{"project_id":22,"start":"2026-12-03T12:00:00Z","tags":["presencial"]}'
+  local before
+  before=$(sim_entries)
+  TRACK_NOW_T="$(tstamp 12:00:00)" run_in "$P/pradera" resume
+  assert_eq 1 "$RC" "resume refuses while the visit runs"
+  TRACK_NOW_T="$(tstamp 12:00:30)" run_in "$P/pradera" resume
+  assert_eq '[["2026-12-03T12:00:00Z","2026-12-03T15:00:00Z","visit-exit"]]' "$(uncertain_q)" "one window in observation too"
+  assert_eq '"manual"' "$(state_q .external.kind)" "the block is set"
+  assert_eq "$before" "$(sim_entries)" "the visit is untouched"
+  assert_eq 0 "$(mutations)" "zero mutations"
+}
+
+test_review_a_visit_timer_blocks_with_its_own_reason_and_our_own_start_is_not_foreign_with_a_queue() {
+  reset_sim
+  visit_config
+  closed_state 22 2026-12-03T12:00:00Z 2026-12-03T12:30:00Z
+  sim __manual '{"project_id":22,"start":"2026-12-03T13:00:00Z","tags":["presencial"]}'
+  sync_at 09:40:00
+  assert_eq '"an on-site visit is running"' "$(state_q .external.reason)" "the queue path names the visit"
+  reset_sim
+  visit_config
+  write_state '{"pending":{"project_id":22,"start":"2026-12-03T13:00:00Z"},"activity":{"closed":[{"project_id":22,"start":"2026-12-03T12:00:00Z","end":"2026-12-03T12:30:00Z","reason":"pause"}]}}'
+  sim __manual '{"project_id":22,"start":"2026-12-03T13:00:00Z","nocw":true}'
+  sync_at 09:40:00
+  assert_eq null "$(state_q '.external // null')" "our own unconfirmed start is not a manual timer, with a queue either"
+}
+
+test_review_watch_timer_rechecks_the_pending_inside_the_lock() {
+  local snippet="$TEST_ROOT_REAL/watch.py"
+  cat >"$snippet" <<'PY'
+import contextlib, importlib.machinery, importlib.util, sys
+loader = importlib.machinery.SourceFileLoader("track_cli", sys.argv[1])
+mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("track_cli", loader))
+loader.exec_module(mod)
+cur = {"id": 5, "project_id": 22, "start": "2026-12-03T12:00:00Z", "duration": -1, "stop": None}
+fresh = {"pending": {"project_id": 22, "start": "2026-12-03T12:00:00Z"}}  # our start was recorded after the stale read
+mod.state_lock = contextlib.nullcontext
+mod.load_state = lambda: fresh
+mod.save_state = lambda s: None
+mod.watch_timer({}, {}, cur)
+print(fresh.get("external"))
+PY
+  assert_eq "None" "$(python3 -B -I "$snippet" "$TRACK_SOURCE")" "a start of our own recorded meanwhile is never blocked"
+}
+
+test_review_an_orphan_that_cannot_be_read_does_not_stop_the_pending_from_publishing() {
+  reset_sim
+  sync_config true
+  orphan_state 2026-11-12T12:00:00Z 2026-11-12T12:30:00Z
+  sim "__fail?code=400&n=1&skip=2&methods=GET"  # the timer and the main read pass; the orphan's own read is refused
+  sync_at 09:31:00
+  assert_eq 1 "$(count_req POST)" "the pending interval is published anyway"
+  assert_in "$OUT$(<"$ERR")" "unanswered request" "the failure is diagnosed"
 }
 
 test_an_unconfirmed_start_of_our_own_is_never_taken_for_a_manual_timer() {
@@ -1608,6 +1668,10 @@ run_test "A12 a visit read from the timer blocks local time until the exit is se
 run_test "ticket 10 a manual timer read by status or sync blocks the indicator even with an empty queue" test_a_manual_timer_read_by_status_or_sync_blocks_even_with_an_empty_queue
 run_test "ticket 10 a manual timer closes the local interval at the last proven signal; resume opens a new one" test_a_manual_timer_closes_the_local_interval_at_the_last_proven_signal
 run_test "ticket 10 a failed read keeps the block and a quota wait makes no request" test_a_manual_block_survives_a_failed_read_and_a_quota_wait_costs_no_request
+run_test "review a visit open at resume is reviewed in observation, with zero mutation" test_review_a_visit_open_at_resume_is_reviewed_in_observation_with_zero_mutation
+run_test "review a visit timer is named, and our own start is never foreign, with a queue too" test_review_a_visit_timer_blocks_with_its_own_reason_and_our_own_start_is_not_foreign_with_a_queue
+run_test "review watch_timer rechecks the pending inside the lock" test_review_watch_timer_rechecks_the_pending_inside_the_lock
+run_test "review an unreadable orphan does not stop the pending from publishing" test_review_an_orphan_that_cannot_be_read_does_not_stop_the_pending_from_publishing
 run_test "ticket 10 an unconfirmed start of our own is not a manual timer" test_an_unconfirmed_start_of_our_own_is_never_taken_for_a_manual_timer
 run_test "ticket 10 an unreachable provider on an empty explicit sync is reported, not remembered" test_an_unreachable_provider_on_an_empty_explicit_sync_is_reported_and_not_remembered
 run_test "ticket 21 add over an occupied period warns, and one confirmed request posts once" test_ticket21_add_over_an_occupied_period_warns_and_posts_once_when_confirmed
