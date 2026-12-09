@@ -6,6 +6,20 @@ zero provider mutations. Enabling and disabling writing was exercised only again
 
 Keep `"writing"` false until the open billing tickets in the tracker are resolved; do not enable it for the pilot.
 
+## Decision: writing enabled on 2026-12-09
+
+The owner enabled `"writing": true` on the real Mac after tickets 09, 10, 19, 21 and 23 were resolved, accepting that
+the remaining `needs-triage` tickets stay open. Conditions that keep the risk low:
+
+- `track auto disable` is on, so nothing publishes without a command. Publish pending work by hand, once or twice a
+  day, with `track sync`; each sync reads once and posts one request per interval.
+- The Toggl Free plan allows 30 API requests per window. `track status` costs one request; `track indicator` and the
+  prompt cost none. A 402 stops every call until the provider's reset.
+- The foreground tab is still `unmapped`, so writes come from manual commands (`start`, `stop`, `switch`, `add`) and
+  from windows confirmed in `track review`, not from tab activity.
+
+The observation steps below still apply; with writing on, step 10 expects only the requests those commands made.
+
 ## Known limits (read first)
 
 - On a real Mac the foreground tab is reported as `unmapped`: no documented way maps a shell's tty to a Ghostty tab
