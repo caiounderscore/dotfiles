@@ -2461,7 +2461,9 @@ test_ticket24_the_command_refuses_secrets_long_or_multiline_text_without_recordi
   long="$(printf 'abcdefg %.0s' $(seq 15))x"
   for bad in "$long" $'duas\nlinhas' "chave AKIAIOSFODNN7EXAMPLE" "role arn:aws:iam::1234:role/x" "conta 123456789012 migrada" \
     "falei com ana@exemplo.com" "clone https://usuario:senha@host.example/repo" "password=hunter2" \
-    "hash 0123456789abcdef0123456789abcdef01234567" "ghp_abcdefghijklmnopqrstuvwxyz0123456789"; do
+    "hash 0123456789abcdef0123456789abcdef01234567" "ghp_abcdefghijklmnopqrstuvwxyz0123456789" \
+    "conta 1234-5678-9012 migrada" "conta 1234 5678 9012" "host 10.1.2.3" "host 172.20.5.5" "host 192.168.0.9" "host 127.0.0.1" \
+    "serviço db.internal" "api.ns.svc.cluster.local" "impressora.local" "pwd: abc" "pass=abc123" "senha abc123" "senha: x1y2"; do
     describe_at 09:30:00 --propose "$bad"
     assert_eq 1 "$RC" "a proposal is refused: ${bad:0:30}"
     assert_not_in "$ERR" "$bad" "the refusal never repeats the text"
@@ -2474,6 +2476,8 @@ test_ticket24_the_command_refuses_secrets_long_or_multiline_text_without_recordi
   assert_eq 0 "$RC" "exactly 120 characters pass"
   describe_at 09:31:00 --propose "$ok"
   assert_eq 0 "$RC" "a plain sentence passes"
+  describe_at 09:32:00 --propose "Ajuste em 2026-12-09 10:00 do plano 172.32 e a senha do cliente"
+  assert_eq 0 "$RC" "a date, a version-like number and the word senha alone pass"
 }
 
 test_ticket24_an_idle_stop_carries_a_description_confirmed_before_it_in_the_same_update() {
