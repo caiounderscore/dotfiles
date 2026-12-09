@@ -57,6 +57,7 @@ MAX_PAGES = 50
 PAGE_CAP = 1000
 LOOKBACK = timedelta(days=7)
 MAX_RATE = Decimal(1000000)
+ACTIVITY_GRAIN = 30  # last_active moves at most this often, so the idle test allows for it
 LABELS = {"remote": "remoto", "onsite": "presencial"}
 
 
@@ -1079,7 +1080,7 @@ def note_idle(cfg, state, ev):
     if silent:
         if not stop and "resume" not in mine:
             mine["resume"], changed = t, True
-    elif old is None or (t > old and (at(t) - at(old)).total_seconds() >= 30):  # utc() strings sort in time order
+    elif old is None or (t > old and (at(t) - at(old)).total_seconds() >= ACTIVITY_GRAIN):  # utc() strings sort in time order
         seen[str(pid)], changed = t, True
     if stop and stop["project_id"] == pid and t > stop["stop"] and "resume" not in stop:
         stop["resume"], changed = t, True
@@ -2208,7 +2209,7 @@ def idle_over(cfg, state, t):
     """True when the owned timer has been idle for the limit; also when nothing local says since when (a read follows)."""
     mine = state["cli_timer"]
     refs = [at(x) for x in (mine.get("start"), (state.get("last_active") or {}).get(str(mine["project_id"]))) if x]
-    return not refs or (t - max(refs)).total_seconds() >= idle_limit(cfg)
+    return not refs or (t - max(refs)).total_seconds() >= idle_limit(cfg) + ACTIVITY_GRAIN
 
 
 def stop_idle(cfg, prov, state, cur):
@@ -2264,7 +2265,11 @@ def restart_idle(cfg, prov, state, cur):
         except Fail as err:
             # A start that may have landed (its record is in "pending") keeps this record: the next tick adopts it.
             # A permanent refusal is not retried every minute.
-            if "pending" not in state and not isinstance(err, (Transient, Quota, Rejected, Keychain)):
+            if isinstance(err, Refused):  # the provider carried nothing out: no start to adopt, no restart to retry
+                state.pop("pending", None)
+                state.pop("idle_stop", None)
+                save_state(state)
+            elif "pending" not in state and not isinstance(err, (Transient, Quota, Rejected, Keychain)):
                 state.pop("idle_stop", None)
                 save_state(state)
             raise
@@ -2281,15 +2286,16 @@ def cmd_tick(cfg, args):
         # A timer from before the idle clock has no reference: it is never ended before the first instant seen here.
         state.setdefault("last_active", {})[key] = utc(now())
         save_state(state)
-    if manual_block(state):  # the time is the person's: nothing restarts later
+    blocked = manual_block(state)  # the time is the person's: nothing restarts later, but our own idle timer still stops
+    if blocked:
         if state.pop("idle_stop", None) is not None:
             save_state(state)
-        return None
+        stop = {}
     unsettled = bool(stop) and not stop.get("settled")
     idle = bool(mine) and not unsettled and idle_over(cfg, state, now())
-    restart = bool(stop.get("settled") and stop.get("resume"))
+    restart = not blocked and bool(stop.get("settled") and stop.get("resume"))
     if not (unsettled or idle or restart):
-        if state.pop("idle_preview", None) is not None:
+        if [state.pop(k, None) for k in ("idle_preview", "tick_wait")] != [None, None]:
             save_state(state)
         return None
     if not writing(cfg):  # preview only: no read, no request
@@ -2304,8 +2310,14 @@ def cmd_tick(cfg, args):
     if hold:
         print("tick: %s" % hold)  # the stop stays pending, still ending at the last activity
         return hold
+    wait = state.get("tick_wait")
+    if wait and provider_now() < at(wait["until"]):
+        print("tick: waiting after a failure until %s" % local_time(cfg, wait["until"]))
+        return "waiting"
     prov = Provider(cfg)
+    had_pending = bool(state.get("pending"))  # a start that may have landed; reading the timer settles it
     cur = current_timer(prov, state)
+    read = cur
     if cur and foreign_timer(state, cur):  # a timer track did not start: never stopped, never restarted
         block_manual(state, foreign_why(cfg, cur))
         save_state(state)
@@ -2315,7 +2327,14 @@ def cmd_tick(cfg, args):
         state.pop("idle_stop")
         save_state(state)
     elif unsettled:  # the entry is not running: was it our update or the person's?
-        row = prov.call("GET", "/me/time_entries/%s" % stop["id"])
+        try:
+            row = prov.call("GET", "/me/time_entries/%s" % stop["id"])
+        except Rejected:  # 401/403: not an entry this credential may read, so not ours
+            row = None
+        except Refused as err:
+            if err.code != 404:
+                raise
+            row = None
         if isinstance(row, dict) and row.get("stop") and parse_time(row["stop"]) == at(stop["stop"]):
             settle_stop(cfg, state)
         else:  # ended or moved by someone else: theirs, never restarted
@@ -2331,8 +2350,14 @@ def cmd_tick(cfg, args):
             stop_idle(cfg, prov, state, cur)
             cur = None
     stop = state.get("idle_stop") or {}
-    if stop.get("settled") and stop.get("resume"):
-        restart_idle(cfg, prov, state, cur)
+    if stop.get("settled") and stop.get("resume") and not blocked:
+        if had_pending and not read:  # the start may have landed and been stopped by the person: never start again
+            state.pop("idle_stop")
+            save_state(state)
+        else:
+            restart_idle(cfg, prov, state, cur)
+    if state.pop("tick_wait", None) is not None:
+        save_state(state)
     return None
 
 
@@ -2366,9 +2391,23 @@ def run_tick(cfg, args):
     if err is not None:
         if isinstance(err, (Transient, Refused)):
             with contextlib.suppress(Fail, OSError):
-                record_access(cfg, *access_for(cfg, err), timeout=1)
+                set_tick_wait(cfg, err)
         raise err
     return 0
+
+
+def set_tick_wait(cfg, err):
+    """The tick's own wait after a failure, apart from the sync's `access`: the sync keeps publishing. A refusal is told
+    to the person once, on the first one."""
+    with state_lock(timeout=1):
+        state = load_state()
+        cause = "refused" if isinstance(err, Refused) else err.cause
+        first = cause == "refused" and (state.get("tick_wait") or {}).get("cause") != "refused"
+        state["tick_wait"] = {"cause": cause, "until": utc(provider_now() + timedelta(
+            seconds=knob(cfg, "sync_cooldown_seconds", 300, 0, 86400)))}
+        save_state(state)
+    if first:
+        notify("track could not stop or restart the timer (%s); check Toggl" % clean(err))
 
 
 def print_tick(cfg, state):

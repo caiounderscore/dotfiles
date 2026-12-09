@@ -2225,6 +2225,96 @@ time.sleep(2)' "$(dirname -- "$STATE_FILE")/lock" &
   assert_eq '[[22,"2026-12-03T12:00:00Z","2026-12-03T12:12:00Z",720]]' "$(track_entries)" "the spooled signal counted: the stop is 09:12"
 }
 
+test_ticket11_a_restart_entry_the_person_stopped_after_a_lost_answer_is_not_started_again() {
+  reset_sim
+  sync_config true
+  start_at 09:00:00
+  agent_at 09:10:00
+  tick_at 09:25:00
+  sig 10:00:00 claude prompt /dev/ttys053
+  sim __drop
+  tick_at 10:00:30
+  assert_eq 1 "$RC" "the answer to the restart was lost"
+  sim __edit '{"id":2,"stop":"2026-12-03T13:03:00Z","duration":180}'  # the entry exists; the person stopped it on the phone
+  quiet
+  tick_at 10:06:00
+  assert_eq 0 "$(count_req POST)" "no second timer"
+  assert_eq null "$(state_q '.idle_stop // null')" "the restart is dropped"
+  assert_eq null "$(state_q '.pending // null')" "with its pending record"
+}
+
+test_ticket11_an_entry_that_is_not_ours_to_read_is_not_ours() {
+  local code
+  for code in 404 403; do
+    reset_sim
+    sync_config true
+    start_at 09:00:00
+    agent_at 09:10:00
+    sim __drop
+    tick_at 09:31:00
+    sim "__fail?code=$code&methods=GET&skip=1&n=1"
+    tick_at 09:37:00
+    assert_eq 0 "$RC" "$code: the tick ends quietly"
+    assert_eq null "$(state_q '.idle_stop // null')" "$code: not ours, forgotten"
+    assert_eq null "$(state_q '.cli_timer // null')" "$code: and the timer is not ours either"
+    assert_eq null "$(state_q '.access // null')" "$code: no credential or review wait is recorded"
+  done
+}
+
+test_ticket11_a_refused_update_tells_the_person_and_never_blocks_the_sync() {
+  reset_sim
+  sync_config true
+  start_at 09:00:00
+  agent_at 09:10:00
+  tick_at 09:25:00
+  sig 10:00:00 claude prompt /dev/ttys053
+  sim "__fail?code=400&methods=POST"
+  quiet
+  tick_at 10:00:30
+  assert_eq 1 "$RC" "the refused start fails the tick"
+  assert_in "$NOTIFY_LOG" "check Toggl" "the person is told once"
+  assert_eq null "$(state_q '.pending // null')" "no pending start"
+  assert_eq null "$(state_q '.idle_stop // null')" "no later restart"
+  assert_eq null "$(state_q '.access // null')" "the sync's own wait is untouched"
+  assert_eq true "$(state_q '.tick_wait != null')" "the tick has its own wait"
+  local n
+  n=$(request_count)
+  tick_at 10:02:00
+  assert_eq "$n" "$(request_count)" "and it keeps to it"
+}
+
+test_ticket11_a_manual_block_still_lets_the_tick_stop_our_own_idle_timer() {
+  reset_sim
+  sync_config true
+  sim __manual '{"project_id":22,"start":"2026-12-03T12:00:00Z"}'
+  status_at 09:05:00
+  assert_eq '"manual"' "$(state_q .external.kind)" "blocked by the phone's timer"
+  sim __edit '{"id":1,"stop":"2026-12-03T12:10:00Z","duration":600}'
+  start_at 09:12:00
+  assert_eq 0 "$RC" "the person starts their own timer"
+  agent_at 09:13:00
+  quiet
+  tick_at 09:30:00
+  assert_eq '[[22,"2026-12-03T12:12:00Z","2026-12-03T12:13:00Z",60]]' "$(track_entries)" "it is stopped at its last activity"
+  sig 10:00:00 claude prompt /dev/ttys053
+  tick_at 10:00:30
+  assert_eq 1 "$(count_req PUT)" "no restart while blocked"
+  assert_eq 0 "$(count_req POST)" "no start"
+}
+
+test_ticket11_the_30_second_throttle_never_stops_before_the_limit_of_real_silence() {
+  reset_sim
+  sync_config true
+  start_at 09:00:00
+  agent_at 09:10:00
+  agent_at 09:10:20   # not written down: less than 30 s after the last one
+  quiet
+  tick_at 09:20:10
+  assert_eq 0 "$(mutations)" "590 s after the real last activity"
+  tick_at 09:21:00
+  assert_eq '[[22,"2026-12-03T12:00:00Z","2026-12-03T12:10:00Z",600]]' "$(track_entries)" "the end is the recorded last activity"
+}
+
 test_ticket11_auto_disable_says_the_idle_clock_stays_on() {
   reset_sim
   sync_config true
@@ -2437,6 +2527,11 @@ run_test "ticket 11 a restart that comes too late is dropped with a notice" test
 run_test "ticket 11 status warns when the idle clock has not run" test_ticket11_status_warns_when_the_idle_clock_has_not_run
 run_test "ticket 11 the stop keeps every field and the hook spools agent signals" test_ticket11_the_stop_keeps_every_field_of_the_entry_and_the_hook_spools_agent_signals
 run_test "ticket 11 auto disable says the idle clock stays on" test_ticket11_auto_disable_says_the_idle_clock_stays_on
+run_test "ticket 11 a restart entry the person stopped after a lost answer is not started again" test_ticket11_a_restart_entry_the_person_stopped_after_a_lost_answer_is_not_started_again
+run_test "ticket 11 an entry that is not ours to read is not ours" test_ticket11_an_entry_that_is_not_ours_to_read_is_not_ours
+run_test "ticket 11 a refused update tells the person and never blocks the sync" test_ticket11_a_refused_update_tells_the_person_and_never_blocks_the_sync
+run_test "ticket 11 a manual block still lets the tick stop our own idle timer" test_ticket11_a_manual_block_still_lets_the_tick_stop_our_own_idle_timer
+run_test "ticket 11 the 30 s throttle never stops before the limit of real silence" test_ticket11_the_30_second_throttle_never_stops_before_the_limit_of_real_silence
 run_test "no automatic PUT or DELETE anywhere in the suite" test_no_automatic_put_or_delete_in_the_whole_suite
 
 printf '1..%s\n' "$TEST_NUMBER"
