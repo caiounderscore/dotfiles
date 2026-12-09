@@ -2527,9 +2527,9 @@ test_ticket24_an_idle_block_without_a_proposal_is_pending_and_one_update_carries
   quiet
   describe_at 09:42:00 --confirm
   assert_eq 0 "$RC" "confirm"
-  assert_eq 1 "$(request_count)" "one request"
+  assert_eq 2 "$(request_count)" "a read of the entry and one update"
   assert_eq 1 "$(count_req PUT)" "an update"
-  jq -s -e '.[0].body | .description == "Revisão da política de admissão" and .start == "2026-12-03T12:00:00Z" and .stop == "2026-12-03T12:20:00Z" and .project_id == 22 and .tags == ["remote"]' "$REQUEST_LOG" >/dev/null \
+  jq -s -e '.[] | select(.method == "PUT") | .body | .description == "Revisão da política de admissão" and .start == "2026-12-03T12:00:00Z" and .stop == "2026-12-03T12:20:00Z" and .project_id == 22 and .tags == ["remote"]' "$REQUEST_LOG" >/dev/null \
     || fail "the update must carry the description and keep start, end, project and tags"
   assert_eq '[[22,"2026-12-03T12:00:00Z","2026-12-03T12:20:00Z",1200]]' "$(track_entries)" "the entry keeps its times"
   status_at 09:43:00
@@ -2632,6 +2632,214 @@ test_ticket24_a_lost_answer_to_the_description_update_is_read_before_it_is_sent_
   assert_in "$OUT" "already applied" "and says so"
   status_at 09:43:00
   assert_not_in "$OUT" "description:" "nothing pending"
+}
+
+# owed_block ID TEXT: a block of track's own that ended and whose description the person confirmed.
+owed_block() { printf '{"id":%s,"project_id":22,"start":"2026-12-03T12:00:00Z","stop":"2026-12-03T12:10:00Z","text":"%s","confirmed":true}' "$1" "$2"; }
+closed_manual() { sim __manual '{"project_id":22,"start":"2026-12-03T12:00:00Z","stop":"2026-12-03T12:10:00Z"}'; }
+
+test_ticket24_the_update_after_the_end_is_built_from_the_entry_as_it_is_now() {
+  reset_sim
+  sync_config true
+  start_at 09:00:00
+  agent_at 09:10:00
+  tick_at 09:31:00
+  sim __edit '{"id":1,"tags":["remote"],"billable":true}'  # the person edits the entry after the end
+  describe_at 09:40:00 --propose "Revisão da política de admissão"
+  quiet
+  describe_at 09:41:00 --confirm
+  assert_eq 0 "$RC" "confirm"
+  assert_eq 1 "$(mutations)" "one mutation"
+  assert_eq GET "$(jq -s -r '.[0].method' "$REQUEST_LOG")" "the entry is read first"
+  jq -s -e '.[] | select(.method == "PUT") | .body | .description == "Revisão da política de admissão" and .tags == ["remote"] and .billable == true and .stop == "2026-12-03T12:10:00Z"' "$REQUEST_LOG" >/dev/null \
+    || fail "the update must be built from the entry as read, changing only the description"
+}
+
+test_ticket24_an_entry_that_cannot_be_read_marks_the_block_failed_and_is_never_resent() {
+  reset_sim
+  sync_config true
+  write_state "{\"blocks\":[$(owed_block 999 "Revisão")]}"
+  quiet
+  tick_at 09:40:00
+  assert_eq 0 "$(mutations)" "no update for an entry that is gone"
+  status_at 09:41:00
+  assert_in "$OUT" "could not apply" "status shows the failed block"
+  quiet
+  tick_at 09:50:00
+  describe_at 09:51:00 --confirm
+  assert_eq 0 "$(request_count)" "and nothing is tried again"
+}
+
+test_ticket24_a_refused_update_marks_the_block_failed_and_a_rejected_credential_does_not() {
+  reset_sim
+  sync_config true
+  start_at 09:00:00
+  agent_at 09:10:00
+  tick_at 09:31:00
+  describe_at 09:40:00 --propose "Revisão"
+  sim "__fail?code=403&n=1&methods=GET"
+  quiet
+  describe_at 09:41:00 --confirm
+  assert_eq 1 "$RC" "a rejected credential is an error"
+  assert_eq 'null' "$(state_q '.blocks[0].failed // null')" "never a failed block"
+  assert_eq 'null' "$(state_q '.blocks[0].applied // null')" "and never applied"
+  sim "__fail?code=off"
+  sim "__fail?code=400&n=1&methods=PUT"
+  describe_at 09:42:00 --confirm
+  assert_eq 1 "$RC" "a refused update"
+  assert_eq 'true' "$(state_q '.blocks[0].failed != null')" "marks the block failed"
+  sim "__fail?code=off"
+  quiet
+  describe_at 09:43:00 --confirm
+  assert_eq 0 "$(request_count)" "and it is not sent again"
+  tick_at 09:50:00
+  assert_eq 0 "$(request_count)" "not by the tick either"
+  status_at 09:51:00
+  assert_in "$OUT" "could not apply" "status shows it"
+}
+
+test_ticket24_one_failed_block_never_holds_the_others_nor_the_idle_clock_and_two_go_per_tick() {
+  reset_sim
+  sync_config true
+  closed_manual
+  closed_manual
+  closed_manual
+  write_state "{\"blocks\":[$(owed_block 999 a),$(owed_block 1 um),$(owed_block 2 dois),$(owed_block 3 tres)]}"
+  quiet
+  tick_at 09:40:00
+  assert_eq 0 "$RC" "a failed description is not a failed tick"
+  assert_eq 1 "$(mutations)" "the unreadable block and one more were handled"
+  assert_eq um "$(entry_text 1)" "the readable one landed"
+  assert_in "$NOTIFY_LOG" "não consegui aplicar a descrição" "the notice is about the description"
+  assert_not_in "$NOTIFY_LOG" "parar ou retomar" "not about the timer"
+  assert_eq null "$(state_q '.tick_wait // null')" "nothing holds the idle clock"
+  tick_at 09:41:00
+  assert_eq 3 "$(mutations)" "the next tick takes the other two"
+  assert_eq "dois tres" "$(entry_text 2) $(entry_text 3)" "both landed"
+}
+
+test_ticket24_a_manual_block_holds_the_sending_of_descriptions() {
+  reset_sim
+  sync_config true
+  closed_manual
+  write_state "{\"external\":{\"kind\":\"manual\",\"since\":\"2026-12-03T12:00:00Z\",\"reason\":\"a manual timer is running\"},\"blocks\":[$(owed_block 1 um)]}"
+  quiet
+  tick_at 09:40:00
+  assert_eq 0 "$(request_count)" "nothing is sent under a manual block"
+}
+
+test_ticket24_confirming_never_stops_a_timer_whose_stop_did_not_land() {
+  reset_sim
+  sync_config true
+  start_at 09:00:00
+  agent_at 09:10:00
+  sim "__fail?code=0&n=1&methods=PUT"
+  tick_at 09:31:00
+  assert_eq 1 "$RC" "the idle stop was lost"
+  describe_at 09:32:00 --propose "Revisão da política de admissão"
+  assert_not_in "$OUT" "--id" "the running block is offered once"
+  quiet
+  describe_at 09:33:00 --confirm
+  assert_eq 0 "$RC" "confirm"
+  assert_eq 0 "$(request_count)" "the live timer is not touched"
+  assert_in "$OUT" "stop that ends the timer" "it goes with the stop"
+  tick_at 09:40:00
+  assert_eq 1 "$(mutations)" "the next tick stops it once, with the text"
+  assert_eq '[[22,"2026-12-03T12:00:00Z","2026-12-03T12:10:00Z",600]]' "$(track_entries)" "at the last activity"
+  assert_eq "Revisão da política de admissão" "$(entry_text 1)" "carrying the confirmed description"
+}
+
+test_ticket24_the_hook_asks_once_per_block_and_skip_dismisses_it() {
+  reset_sim
+  sync_config true
+  start_at 09:00:00
+  agent_at 09:10:00
+  tick_at 09:31:00
+  TRACK_NOW_T="$(tstamp 09:33:00)" run_in "$P/pradera" context --pending --source claude
+  assert_in "$OUT" "describe --propose" "the first prompt asks"
+  TRACK_NOW_T="$(tstamp 09:34:00)" run_in "$P/pradera" context --pending --source claude
+  assert_eq "" "$(<"$OUT")" "the second prompt does not"
+  TRACK_NOW_T="$(tstamp 09:35:00)" run_in "$P/pradera" context --source claude
+  assert_in "$OUT" "describe --propose" "a new session asks again"
+  describe_at 09:36:00 --skip
+  assert_eq 0 "$RC" "skip"
+  TRACK_NOW_T="$(tstamp 09:37:00)" run_in "$P/pradera" context --source claude
+  assert_eq "" "$(<"$OUT")" "a skipped block is not asked for"
+  status_at 09:38:00
+  assert_not_in "$OUT" "description:" "nor listed"
+}
+
+test_ticket24_the_cut_of_old_blocks_never_drops_a_confirmed_description_still_owed() {
+  reset_sim
+  sync_config true
+  start_at 09:00:00
+  local list i
+  list="$(owed_block 101 pendente)"
+  for i in $(seq 102 120); do list+=",$(owed_block "$i" ok | jq -c '.applied = true')"; done
+  write_state "$(jq -c --argjson b "[$list]" '.blocks = $b' "$STATE_FILE")"
+  TRACK_NOW_T="$(tstamp 10:00:00)" run_in "$P/pradera" stop
+  assert_eq 0 "$RC" "stop"
+  assert_eq 20 "$(state_q '.blocks | length')" "twenty are kept"
+  assert_eq true "$(state_q '[.blocks[].id] | index(101) != null')" "the owed one stayed"
+  assert_eq true "$(state_q '[.blocks[].id] | index(102) == null')" "the oldest applied one went"
+}
+
+test_ticket24_confirm_asks_for_an_id_when_two_proposals_wait_and_never_ignores_text() {
+  reset_sim
+  sync_config false
+  write_state '{"blocks":[{"id":1,"project_id":22,"start":"2026-12-03T12:00:00Z","stop":"2026-12-03T12:10:00Z","text":"um","confirmed":false},{"id":2,"project_id":22,"start":"2026-12-03T13:00:00Z","stop":"2026-12-03T13:10:00Z","text":"dois","confirmed":false}]}'
+  describe_at 09:40:00 --confirm
+  assert_eq 1 "$RC" "two proposals: which one?"
+  assert_in "$ERR" "--id" "the error says so"
+  describe_at 09:41:00 --confirm --id 2 --text "dois editado"
+  assert_eq 0 "$RC" "with an id"
+  assert_eq '["dois editado"]' "$(state_q '[.blocks[] | select(.confirmed) | .text]')" "only that one"
+  describe_at 09:42:00 --confirm --id 2 --text "outro"
+  assert_eq 1 "$RC" "a text for a block that is already confirmed is not ignored"
+  describe_at 09:43:00 --propose "x" --text "y"
+  assert_eq 1 "$RC" "nor a text beside a proposal"
+}
+
+test_ticket24_pause_and_switch_carry_a_confirmed_description() {
+  reset_sim
+  sync_config true
+  start_at 09:00:00
+  describe_at 09:10:00 --propose "Revisão da política de admissão"
+  describe_at 09:11:00 --confirm
+  quiet
+  TRACK_NOW_T="$(tstamp 10:00:00)" run_in "$P/pradera" pause
+  assert_eq 0 "$RC" "pause"
+  assert_eq 1 "$(mutations)" "one mutation"
+  assert_eq 1 "$(count_req PUT)" "the update carries the end and the text"
+  assert_eq "Revisão da política de admissão" "$(entry_text 1)" "on the entry"
+  assert_eq '[[22,"2026-12-03T12:00:00Z","2026-12-03T13:00:00Z",3600]]' "$(track_entries)" "ended at the pause"
+  reset_sim
+  sync_config true
+  start_at 09:00:00
+  describe_at 09:10:00 --propose "Revisão da política de admissão"
+  describe_at 09:11:00 --confirm
+  quiet
+  TRACK_NOW_T="$(tstamp 10:00:00)" run_in "$P/pradera" switch --project "Platform Engineering"
+  assert_eq 0 "$RC" "switch"
+  assert_eq 1 "$(count_req PUT)" "the old block ends with its text"
+  assert_eq 1 "$(count_req POST)" "and the new one starts"
+  assert_eq "Revisão da política de admissão" "$(entry_text 1)" "on the old entry"
+}
+
+test_ticket24_a_stop_whose_answer_was_lost_is_settled_by_a_read_never_by_a_second_update() {
+  reset_sim
+  sync_config true
+  start_at 09:00:00
+  describe_at 09:10:00 --propose "Revisão da política de admissão"
+  describe_at 09:11:00 --confirm
+  sim __drop
+  TRACK_NOW_T="$(tstamp 10:00:00)" run_in "$P/pradera" stop
+  assert_eq 1 "$RC" "the answer was lost"
+  assert_eq "Revisão da política de admissão" "$(entry_text 1)" "but the entry was stopped with the text"
+  quiet
+  tick_at 10:40:00
+  assert_eq 0 "$(mutations)" "no second update"
+  assert_eq true "$(state_q '.blocks[0].applied')" "the block is settled as applied"
 }
 
 test_no_automatic_put_or_delete_in_the_whole_suite() {
@@ -2752,6 +2960,17 @@ run_test "ticket 24 an entry that is not track's own is never described" test_ti
 run_test "ticket 24 a proposal that was not confirmed is never sent" test_ticket24_a_proposal_that_was_not_confirmed_is_never_sent
 run_test "ticket 24 a confirmation under observation or a quota wait is local and sent later" test_ticket24_a_confirmation_under_observation_or_a_quota_wait_is_local_and_sent_later
 run_test "ticket 24 a lost answer to the description update is read before it is sent again" test_ticket24_a_lost_answer_to_the_description_update_is_read_before_it_is_sent_again
+run_test "ticket 24 the update after the end is built from the entry as it is now" test_ticket24_the_update_after_the_end_is_built_from_the_entry_as_it_is_now
+run_test "ticket 24 an entry that cannot be read marks the block failed and is never resent" test_ticket24_an_entry_that_cannot_be_read_marks_the_block_failed_and_is_never_resent
+run_test "ticket 24 a refused update marks the block failed and a rejected credential does not" test_ticket24_a_refused_update_marks_the_block_failed_and_a_rejected_credential_does_not
+run_test "ticket 24 one failed block never holds the others nor the idle clock and two go per tick" test_ticket24_one_failed_block_never_holds_the_others_nor_the_idle_clock_and_two_go_per_tick
+run_test "ticket 24 a manual block holds the sending of descriptions" test_ticket24_a_manual_block_holds_the_sending_of_descriptions
+run_test "ticket 24 confirming never stops a timer whose stop did not land" test_ticket24_confirming_never_stops_a_timer_whose_stop_did_not_land
+run_test "ticket 24 the hook asks once per block and skip dismisses it" test_ticket24_the_hook_asks_once_per_block_and_skip_dismisses_it
+run_test "ticket 24 the cut of old blocks never drops a confirmed description still owed" test_ticket24_the_cut_of_old_blocks_never_drops_a_confirmed_description_still_owed
+run_test "ticket 24 confirm asks for an id when two proposals wait and never ignores text" test_ticket24_confirm_asks_for_an_id_when_two_proposals_wait_and_never_ignores_text
+run_test "ticket 24 pause and switch carry a confirmed description" test_ticket24_pause_and_switch_carry_a_confirmed_description
+run_test "ticket 24 a stop whose answer was lost is settled by a read never by a second update" test_ticket24_a_stop_whose_answer_was_lost_is_settled_by_a_read_never_by_a_second_update
 run_test "no automatic PUT or DELETE anywhere in the suite" test_no_automatic_put_or_delete_in_the_whole_suite
 
 printf '1..%s\n' "$TEST_NUMBER"

@@ -178,9 +178,14 @@ and the person confirms it; nothing is sent before that.
   else the newest block of track's own that ended without a confirmed description (`--id N` picks another).
 - `track describe --confirm [--text "<edited text>"]`: the person's act. While the timer runs it only records the
   confirmation, and the text rides the same update that ends the timer (`track stop`, `pause`, `switch` or the idle
-  stop): no extra request. After the end it costs one update carrying the whole entry with the new description (start,
-  end, project, tags kept). With `"writing": false` or a quota wait it only records locally; the tick sends it at the
-  first permitted minute. A lost answer is settled by a read before any second update.
+  stop): no extra request. After the end it costs a read of the entry and one update built from what the read
+  returned, changing only the description (start, end, project, tags, billable kept). With `"writing": false`, a
+  quota wait or a manual block it only records locally; the tick sends it at the first permitted minute, two blocks
+  per tick at most. The read comes first every time, so a lost answer is settled by it and nothing is sent twice.
+  A refused update (400) or an entry that is gone (404) marks the block failed: `track status` shows it and it is never
+  sent again; it never holds the idle stop or restart. A rejected credential is an error, not a failed block.
+  `--confirm` needs `--id N` when more than one block has a proposal, and refuses a `--text` it cannot apply.
+  `track describe --skip [--id N]` dismisses a block: nobody asks for it again.
 - The text is checked by the command itself, not by a prompt: at most 120 characters, one line, and refused when it
   looks like an AWS access key, an ARN, a 12-digit account number, an e-mail address, a URL with credentials, a
   `token=`/`password=`/`chave:` assignment, a known token shape or any 32-character unbroken string. The refusal names
@@ -189,10 +194,10 @@ and the person confirms it; nothing is sent before that.
   sync published, a timer from the phone or the web, or any other id is refused with zero requests.
 - `track status` lists blocks that ended without a confirmed description (`description:` lines). `track context` (the
   session start) and the new `UserPromptSubmit` entry (`track context --pending --source <client>`, whose output reaches
-  the model) ask the agent to propose one, once per block: a block with a proposal is not asked for again.
+  the model) ask the agent to propose one, once per block: a block with a proposal is not asked for again, and the prompt hook asks only once per block (the session
+  start asks again).
 - Activation: the new hook entry is installed by `track setup --hooks` (preview) and `track setup --hooks --apply`
   (backup first, a repeat adds nothing). Undo it with the rollback above. Until then only the session-start line and
   `track status` show the pending blocks.
-- Trade-off: the update after the end carries the entry as track saw it when the block ended (or as the provider
-  returned it, after a lost answer). A change the person made in Toggl to that entry's tags or times in between would
-  be overwritten by it; the description alone is the intended change.
+- The update that rides a stop (manual or idle) carries the entry as it is when the timer stops, which is the same
+  update that ends it.

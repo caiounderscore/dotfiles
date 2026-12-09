@@ -606,6 +606,7 @@ def stop_owned(cfg, prov, state, cur):
             end = parse_time((done or {}).get("stop") or utc(provider_now()))
             end_own(state, cur, entry_body(cur, start=cur["start"], stop=utc(end),
                                            duration=int((end - parse_time(cur["start"])).total_seconds())))
+            save_state(state)
         return
     end = max(provider_now(), parse_time(cur["start"]))
     body = entry_body(cur, description=text, start=cur["start"], stop=utc(end),
@@ -2061,10 +2062,19 @@ def cmd_context(cfg, args):
             since = at(mine["start"]).astimezone(report_tz(cfg)).strftime("%H:%M")
             print("track: a timer for %s has been running since %s (started by track; it stops itself after %d minutes "
                   "without activity in this project)" % (label(cfg, mine["project_id"]), since, idle_limit(cfg) // 60))
-        for b in [b for b in undescribed(state) if b.get("project_id") == entry.get("project_id") and not b.get("text")][:3]:
+        pend = [b for b in undescribed(state) if b.get("project_id") == entry.get("project_id") and not b.get("text")
+                and not (args.pending and b.get("nagged"))][:3]
+        for b in pend:
             print("track: the block %s ended without a description. Propose one with: track describe --propose \"<text>\" "
                   "(one line, up to %d characters, no secrets, e-mails, keys or account numbers), show it to the person and "
                   "let them run track describe --confirm; never confirm it yourself" % (block_label(cfg, b), DESCRIBE_MAX))
+        if args.pending and pend:  # the prompt hook asks once per block
+            with state_lock(timeout=1):
+                fresh = load_state()
+                for b in pend:
+                    if find_block(fresh, b["id"]):
+                        find_block(fresh, b["id"])["nagged"] = True
+                save_state(fresh)
     except (Fail, KeyError, TypeError, ValueError, AttributeError, OverflowError, OSError):
         pass
     return 0
@@ -2302,6 +2312,9 @@ def restart_idle(cfg, prov, state, cur):
     stop = state["idle_stop"]
     entry = next((e for e in cfg["projects"] if e.get("project_id") == stop["project_id"]), None)
     if cur and owned(state, cur):  # an earlier restart whose answer was lost: it landed
+        lost = find_block(state, stop.get("id"))
+        if lost and lost["id"] == running_id(state):
+            unend(lost)
         state.pop("idle_stop")
         save_state(state)
     elif cur or entry is None:  # someone else's timer owns the time now, or the project left the map
@@ -2351,7 +2364,7 @@ def cmd_tick(cfg, args):
     unsettled = bool(stop) and not stop.get("settled")
     idle = bool(mine) and not unsettled and idle_over(cfg, state, now())
     restart = not blocked and bool(stop.get("settled") and stop.get("resume"))
-    sending = writing(cfg) and bool(owed(state))  # a description the person confirmed while nothing could be sent
+    sending = writing(cfg) and not blocked and bool(owed(state))  # a description the person confirmed while nothing could be sent
     if not (unsettled or idle or restart or sending):
         if [state.pop(k, None) for k in ("idle_preview", "tick_wait")] != [None, None]:
             save_state(state)
@@ -2387,6 +2400,9 @@ def cmd_tick(cfg, args):
         return None
     running = bool(cur) and owned(state, cur)
     if unsettled and running:  # the update did not land: forget it and judge again
+        lost = find_block(state, stop.get("id"))
+        if lost:
+            unend(lost)
         state.pop("idle_stop")
         save_state(state)
     elif unsettled:  # the entry is not running: was it our update or the person's?
@@ -2419,7 +2435,8 @@ def cmd_tick(cfg, args):
             save_state(state)
         else:
             restart_idle(cfg, prov, state, cur)
-    send_owed(cfg, prov, state)
+    if not blocked:
+        send_owed(cfg, prov, state)
     if state.pop("tick_wait", None) is not None:
         save_state(state)
     return None
@@ -2533,15 +2550,31 @@ def find_block(state, bid):
     return next((b for b in state.get("blocks") or [] if b.get("id") == bid), None)
 
 
+def running_id(state):
+    return (state.get("cli_timer") or {}).get("id")
+
+
+def add_block(state, block):
+    """Appends a block and cuts the list to BLOCKS_KEPT: the oldest already applied, skipped or failed go first, then the
+    oldest never confirmed. A confirmed description still owed is never dropped."""
+    blocks = state.setdefault("blocks", [])
+    blocks.append(block)
+    while len(blocks) > BLOCKS_KEPT:
+        old = blocks[:-1]
+        victim = next((b for b in old if b.get("applied") or b.get("skipped") or b.get("failed")), None) \
+            or next((b for b in old if not b.get("confirmed")), None)
+        if victim is None:
+            return
+        blocks.remove(victim)
+
+
 def end_own(state, cur, body):
     """Records that track's own timer `cur` ended as `body` (its update body); returns its block."""
-    blocks = state.setdefault("blocks", [])
     block = find_block(state, cur["id"])
     if block is None:
         block = {"id": cur["id"], "confirmed": False}
-        blocks.append(block)
+        add_block(state, block)
     block.update(project_id=cur["project_id"], start=body["start"], stop=body["stop"], body=body)
-    del blocks[:-BLOCKS_KEPT]
     return block
 
 
@@ -2556,21 +2589,22 @@ def block_label(cfg, b):
 
 
 def undescribed(state):
-    """Ended blocks of track's own, newest first, whose description is not confirmed."""
-    return [b for b in reversed(state.get("blocks") or []) if b.get("stop") and not b.get("confirmed")]
+    """Ended blocks of track's own, newest first, whose description is neither confirmed nor dismissed."""
+    return [b for b in reversed(state.get("blocks") or [])
+            if b.get("stop") and not b.get("confirmed") and not b.get("skipped") and b["id"] != running_id(state)]
 
 
 def owed(state):
-    """Confirmed descriptions of ended blocks that the provider may not have yet."""
-    running = (state.get("cli_timer") or {}).get("id")
-    return [b for b in state.get("blocks") or [] if b.get("stop") and b.get("confirmed") and not b.get("applied") and b["id"] != running]
+    """Confirmed descriptions of ended blocks that the provider may not have yet. A block whose timer still runs is not
+    one: its text goes with the stop."""
+    return [b for b in state.get("blocks") or []
+            if b.get("stop") and b.get("confirmed") and not b.get("applied") and not b.get("failed") and b["id"] != running_id(state)]
 
 
 def read_entry(prov, eid):
+    """The entry by id; None when it is gone (404) or the answer is not an entry. A rejected credential raises."""
     try:
         row = prov.call("GET", "/me/time_entries/%s" % eid)
-    except Rejected:  # 401/403: not an entry this credential may read
-        return None
     except Refused as err:
         if err.code != 404:
             raise
@@ -2578,36 +2612,38 @@ def read_entry(prov, eid):
     return row if isinstance(row, dict) else None
 
 
+def fail_block(state, b, why):
+    b["failed"] = clean(why)[:120]
+    save_state(state)
+
+
 def flush_describe(cfg, prov, state, b):
-    """One update with the confirmed text of an ended block. After an earlier attempt whose answer may have been lost,
-    the entry is read first: nothing is sent again if the text is already there."""
-    body = dict(b["body"], description=b["text"])
-    if b.get("sent"):
-        row = read_entry(prov, b["id"])
-        if row is None:  # gone, or not readable: nothing more to do for it
-            b["applied"] = True
-            save_state(state)
-            print("track: block %s can no longer be read; its description was left alone" % b["id"])
-            return
-        if not row.get("stop"):  # the earlier update did not land and the timer still runs
-            unend(b)
-            save_state(state)
-            return
-        if row.get("description") == b["text"]:
-            b["applied"] = True
-            save_state(state)
-            print("description already applied; nothing to send")
-            return
-        body = entry_body(row, description=b["text"], start=row["start"], stop=row["stop"],
-                          duration=int((parse_time(row["stop"]) - parse_time(row["start"])).total_seconds()))
+    """One update with the confirmed text of an ended block, built from the entry as it is now (only the description
+    changes). The entry is always read first, so a lost answer is settled by that read and nothing is sent twice. A
+    refusal or a vanished entry marks the block failed: it is never sent again."""
+    if b["id"] == running_id(state):
+        raise Fail("the timer of this block is still running; its description goes with the stop")
+    row = read_entry(prov, b["id"])  # a rejected credential raises: the block stays as it was
+    if row is None:
+        fail_block(state, b, "the entry can no longer be read")
+        raise Refused("block %s can no longer be read; its description was not applied" % b["id"], 404)
+    if not row.get("stop"):  # an earlier stop did not land and the timer still runs: the text waits for its stop
+        unend(b)
+        save_state(state)
+        return
+    if row.get("description") == b["text"]:
+        b["applied"] = True
+        save_state(state)
+        print("description already applied; nothing to send")
+        return
+    body = entry_body(row, description=b["text"], start=row["start"], stop=row["stop"],
+                      duration=int((parse_time(row["stop"]) - parse_time(row["start"])).total_seconds()))
     b["sent"] = True
-    save_state(state)  # before the update: after a lost answer the next attempt reads first
+    save_state(state)
     try:
         send(cfg, prov, "PUT", "/workspaces/%s/time_entries/%s" % (body.get("workspace_id", cfg["workspace_id"]), b["id"]), body)
-    except Fail as err:
-        if not (isinstance(err, Transient) and not err.absent):  # a definite failure: nothing was applied
-            b["sent"] = False
-            save_state(state)
+    except Refused as err:  # the provider carried nothing out and will not: no retry
+        fail_block(state, b, err)
         raise
     b["applied"] = True
     save_state(state)
@@ -2615,8 +2651,22 @@ def flush_describe(cfg, prov, state, b):
 
 
 def send_owed(cfg, prov, state):
-    for b in owed(state):
-        flush_describe(cfg, prov, state, b)
+    """At most two owed descriptions per tick, each on its own: a failed one never holds the others, and a failure never
+    writes the wait that holds the idle stop and restart (it has its own)."""
+    wait = state.get("describe_wait")
+    if wait and provider_now() < at(wait["until"]):
+        return
+    for b in owed(state)[:2]:
+        try:
+            flush_describe(cfg, prov, state, b)
+        except Refused as err:
+            notify("track: não consegui aplicar a descrição do bloco %s (%s); veja track status" % (b["id"], clean(err)))
+        except Transient:
+            state["describe_wait"] = {"until": utc(provider_now() + timedelta(seconds=knob(cfg, "sync_cooldown_seconds", 300, 0, 86400)))}
+            save_state(state)
+            return
+    if state.pop("describe_wait", None) is not None:
+        save_state(state)
 
 
 def describe_candidates(state):
@@ -2624,28 +2674,34 @@ def describe_candidates(state):
     mine = state.get("cli_timer") or {}
     out = []
     if mine.get("id") is not None:
-        block = find_block(state, mine["id"])
-        if block is None:
-            block = {"id": mine["id"], "project_id": mine.get("project_id"), "start": mine.get("start"), "confirmed": False}
-        if not block.get("confirmed"):
+        block = find_block(state, mine["id"]) or {"id": mine["id"], "project_id": mine.get("project_id"), "start": mine.get("start"), "confirmed": False}
+        if not block.get("confirmed") and not block.get("skipped"):
             out.append(block)
     return out + undescribed(state)
 
 
 def keep_block(state, block):
     if find_block(state, block["id"]) is None:
-        state.setdefault("blocks", []).append(block)
-        del state["blocks"][:-BLOCKS_KEPT]
+        add_block(state, block)
 
 
 def cmd_describe(cfg, args):
+    if args.text is not None and not args.confirm:
+        raise Fail("--text goes with --confirm")
     state = load_state()
     cands = describe_candidates(state)
-    retry = [] if args.propose is not None else owed(state)  # confirmed already, the update not known to have landed
+    retry = owed(state) if args.confirm else []  # confirmed already, the update not known to have landed
     if args.id is not None:
         cands, retry = [b for b in cands if b["id"] == args.id], [b for b in retry if b["id"] == args.id]
     if not cands and not retry:
         raise Fail("no timer or block of track's own is waiting for a description (a block that track did not start is never described)")
+    if args.skip:
+        block = cands[0]
+        block["skipped"] = True
+        keep_block(state, block)
+        save_state(state)
+        print("%s will not be asked for a description" % block_label(cfg, block))
+        return 0
     if args.propose is not None:
         block = cands[0]
         block["text"] = check_description(args.propose)
@@ -2655,17 +2711,22 @@ def cmd_describe(cfg, args):
         print("nothing was sent. The person confirms with: track describe --confirm%s [--text \"<edited text>\"]"
               % (" --id %s" % block["id"] if len(cands) > 1 else ""))
         return 0
-    block = next((b for b in cands if b.get("text")), cands[0] if args.text is not None and cands else None)
+    proposed = [b for b in cands if b.get("text")]
+    if args.id is None and (len(proposed) > 1 or (not proposed and args.text is not None and len(cands) > 1)):
+        raise Fail("more than one block waits for a description; say which with --id N (track status lists them)")
+    block = proposed[0] if proposed else (cands[0] if args.text is not None and cands else None)
     if block is None and not retry:
         raise Fail("there is no proposal to confirm; run track describe --propose first")
     if block is None:
+        if args.text is not None:
+            raise Fail("that block's description is already confirmed; its text cannot be changed here")
         block = retry[-1]
     else:
         block["text"] = check_description(args.text if args.text is not None else block["text"])
         block["confirmed"] = True
         keep_block(state, block)
         save_state(state)
-    if not block.get("stop"):
+    if block["id"] == running_id(state):
         print("description confirmed for %s; it goes with the stop that ends the timer" % block_label(cfg, block))
         return 0
     if not writing(cfg):
@@ -2681,8 +2742,9 @@ def cmd_describe(cfg, args):
 
 def print_pending(cfg, state):
     for b in reversed(state.get("blocks") or []):
-        if b.get("stop") and not b.get("applied"):
-            note = ("confirmed, not sent yet" if b.get("confirmed") else
+        if b.get("stop") and not b.get("applied") and not b.get("skipped") and b["id"] != running_id(state):
+            note = ("could not apply the description (%s); it will not be sent again" % clean(b["failed"]) if b.get("failed") else
+                    "confirmed, not sent yet" if b.get("confirmed") else
                     "proposed, awaiting confirmation: %s" % clean(b["text"]) if b.get("text") else "no description yet; propose one")
             print("description: %s: %s" % (block_label(cfg, b), note))
 
@@ -3243,6 +3305,7 @@ def main(argv):
     dm = dp.add_mutually_exclusive_group(required=True)
     dm.add_argument("--propose", metavar="TEXT", help="validate and keep a proposal locally; sends nothing")
     dm.add_argument("--confirm", action="store_true", help="confirm the proposal (the person's act)")
+    dm.add_argument("--skip", action="store_true", help="never ask for this block's description")
     dp.add_argument("--text", help="with --confirm: the person's edited text")
     dp.add_argument("--id", type=int, help="the block, when more than one waits")
     dp.set_defaults(fn=cmd_describe)
