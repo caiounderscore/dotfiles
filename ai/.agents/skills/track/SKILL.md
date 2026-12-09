@@ -12,6 +12,8 @@ Run the `track` CLI (installed at `~/.local/bin/track`); never call the Toggl AP
 | `track status` | Client, project, how the path was resolved, mode, and the running remote timer. |
 | `track setup` | Read-only preview that validates workspace, client and project IDs against Toggl. Edits no settings or hooks. |
 | `track setup --hooks` [`--apply`] | Previews, then merges only track's own `UserPromptSubmit` entries into the machine-local `~/.claude/settings.json` and `~/.codex/hooks.json` (existing entries and key order kept, timestamped backup first, atomic write, a second apply changes nothing). Never calls the provider. Run `--apply` only when the user asks. |
+| `track describe --propose "<text>"` | Keeps a proposed description (one line, up to 120 characters, validated by the command) for the running timer or the newest ended block of track's own; sends nothing. |
+| `track describe --confirm [--text "<edited text>"]` | The person's confirmation; sends the text with the stop that ends the timer, or in one update after it. Never run it yourself. |
 | `track signal --source <zsh/claude/codex> --kind <kind>` | Hook entry point, not for manual use: records one local activity signal and returns. Never touches the network. |
 | `track start [--project <name>]` | Starts a live entry. A repeat keeps a single entry. |
 | `track pause` / `track resume` | Pause stops the entry and records a local pause. Resume starts a new entry only when no timer is running. |
@@ -35,6 +37,12 @@ Activity (local preview, nothing is published):
 - A FocusBreaks pause closes the interval at the last proven work; a reminder, a break or a missed revision records an uncertain window once. Entering focus, resuming and skipping yield zero hours; the next human action decides. The coordinator's recovery file is only read; its socket is never queried. With the app closed the tabs still work.
 - A manual timer or an on-site visit (`external` in the local state) suspends all of this.
 - `track status` shows the preview (`open`, `pending switch`, `closed`, `uncertain`, `candidates`, `focusbreaks`). Signals never store a command line, prompt, window title, URL or repository name. A signal that finds the state locked waits in a private spool and is merged by the next command; `signals not recorded` counts the ones that could not be saved (corrupt state or map, removed directory). Synthetic clock, tab and foreground overrides work only with `TRACK_TEST=1`.
+
+Descriptions:
+
+- At the end of each block (a `stop`, `pause` or `switch` you ran, or one the idle clock made), propose a description of the work in one line with `track describe --propose "<text>"`, show it to the user and wait. Only the user runs `track describe --confirm` (or tells you to, after seeing the text); never confirm in their place, and never edit a confirmed text.
+- Describe the work, not the secrets: no tokens, keys, account numbers, ARNs, e-mails, URLs with credentials, or names of people or systems the user would not show a client. The command refuses those patterns, but do not rely on it.
+- A session line or `track status` that says a block ended without a description is the cue to propose one. A block without a confirmed description keeps the map's description; that is acceptable.
 
 Publishing:
 

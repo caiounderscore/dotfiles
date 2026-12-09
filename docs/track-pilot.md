@@ -100,11 +100,11 @@ undocumented variables: record them in the table above before relying on them.
    `diff <file>.track-backup-<time> <file>` (`<time>` is the stamp in the backup name). If only track's entry differs,
    copy the backup over the file. Otherwise keep a copy of the current file (`cp <file> <file>.pre-undo`) and remove
    only track's entries, which are the hooks (in every event: `UserPromptSubmit`, `PostToolUse`, `Stop` and
-   `SessionStart`) whose command starts with `PREFIX` or `CONTEXT` below (`HOOK_PREFIX` and `CONTEXT_PREFIX` in
-   `track/.local/bin/track`):
-   `jq --arg p "$PREFIX" --arg c "$CONTEXT" '.hooks |= with_entries(.value |= (map(.hooks |= map(select(.command | (startswith($p) or startswith($c)) | not))) | map(select(.hooks | length > 0))))' <file> > <file>.new && mv <file>.new <file>`
-   with `PREFIX='"$HOME/.local/bin/track" signal --source '` and `CONTEXT='"$HOME/.local/bin/track" context --source '`
-   (literal text, single quotes). An event left empty by this stays as `[]`, which both clients accept.
+   `SessionStart`) whose command starts with `PREFIX`, `CONTEXT` or `PENDING` below (`HOOK_PREFIX`, `CONTEXT_PREFIX` and
+   `PENDING_PREFIX` in `track/.local/bin/track`):
+   `jq --arg p "$PREFIX" --arg c "$CONTEXT" --arg d "$PENDING" '.hooks |= with_entries(.value |= (map(.hooks |= map(select(.command | (startswith($p) or startswith($c) or startswith($d)) | not))) | map(select(.hooks | length > 0))))' <file> > <file>.new && mv <file>.new <file>`
+   with `PREFIX='"$HOME/.local/bin/track" signal --source '`, `CONTEXT='"$HOME/.local/bin/track" context --source '` and
+   `PENDING='"$HOME/.local/bin/track" context --pending --source '` (literal text, single quotes). An event left empty by this stays as `[]`, which both clients accept.
 3. Remove the `~/.track-hooks.zsh` link (`stow -D zsh` unlinks the whole package; unlink only that file if you want to
    keep the others) and open new tabs.
 4. Remove the idle clock too (see "Idle stop and restart" below): `launchctl bootout` and the Stow unlink.
@@ -168,3 +168,31 @@ stow -D --no-folding --dir="$REPO_DIR" --target="$HOME" track
 The second command unlinks the whole `track` package, including the CLI; to keep the CLI, delete only the link
 `~/Library/LaunchAgents/dev.dotfiles.track-tick.plist`. Then remove the hooks as in "Rollback" step 2. A timer that
 the clock stopped is an ordinary entry; nothing has to be repaired.
+
+## Description of each block (ticket 24)
+
+Every entry of track's own leaves with the map's `description`. The agent can propose a better one at the end of a block
+and the person confirms it; nothing is sent before that.
+
+- `track describe --propose "<text>"`: validates and keeps the proposal locally (zero requests) for the running timer,
+  else the newest block of track's own that ended without a confirmed description (`--id N` picks another).
+- `track describe --confirm [--text "<edited text>"]`: the person's act. While the timer runs it only records the
+  confirmation, and the text rides the same update that ends the timer (`track stop`, `pause`, `switch` or the idle
+  stop): no extra request. After the end it costs one update carrying the whole entry with the new description (start,
+  end, project, tags kept). With `"writing": false` or a quota wait it only records locally; the tick sends it at the
+  first permitted minute. A lost answer is settled by a read before any second update.
+- The text is checked by the command itself, not by a prompt: at most 120 characters, one line, and refused when it
+  looks like an AWS access key, an ARN, a 12-digit account number, an e-mail address, a URL with credentials, a
+  `token=`/`password=`/`chave:` assignment, a known token shape or any 32-character unbroken string. The refusal names
+  the reason, never the text.
+- Only blocks of track's own can be described: the ids are kept in `state.json` (`blocks`, the newest 20). An entry the
+  sync published, a timer from the phone or the web, or any other id is refused with zero requests.
+- `track status` lists blocks that ended without a confirmed description (`description:` lines). `track context` (the
+  session start) and the new `UserPromptSubmit` entry (`track context --pending --source <client>`, whose output reaches
+  the model) ask the agent to propose one, once per block: a block with a proposal is not asked for again.
+- Activation: the new hook entry is installed by `track setup --hooks` (preview) and `track setup --hooks --apply`
+  (backup first, a repeat adds nothing). Undo it with the rollback above. Until then only the session-start line and
+  `track status` show the pending blocks.
+- Trade-off: the update after the end carries the entry as track saw it when the block ended (or as the provider
+  returned it, after a lost answer). A change the person made in Toggl to that entry's tags or times in between would
+  be overwritten by it; the description alone is the intended change.

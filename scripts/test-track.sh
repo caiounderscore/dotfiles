@@ -599,6 +599,9 @@ test_setup_hooks_previews_then_merges_idempotently() {
   entry='"$HOME/.local/bin/track" signal --source claude --kind prompt >/dev/null 2>&1 || true'
   assert_eq "$(jq -nc --arg c "$entry" '$c')" "$(jq -c '.hooks.UserPromptSubmit[1].hooks[0].command' "$cl")" "claude command is silent and never fails the prompt"
   assert_eq '"command"' "$(jq -c '.hooks.UserPromptSubmit[1].hooks[0].type' "$cl")" "type"
+  assert_eq '"\"$HOME/.local/bin/track\" context --pending --source claude 2>/dev/null || true"' "$(jq -c '.hooks.UserPromptSubmit[2].hooks[0].command' "$cl")" "an entry of its own, apart from the silent signal, prints the pending descriptions"
+  assert_eq '"\"$HOME/.local/bin/track\" context --pending --source codex 2>/dev/null || true"' "$(jq -c '.hooks.UserPromptSubmit[1].hooks[0].command' "$cx")" "and codex gets it too"
+  assert_in "$OUT" "pending descriptions" "(the apply output names it)"
   assert_eq "$(jq -nc --arg c "${entry/claude/codex}" '$c')" "$(jq -c '.hooks.UserPromptSubmit[0].hooks[0].command' "$cx")" "codex command"
   assert_eq 1 "$(ls "$TEST_HOME"/.claude/settings.json.track-backup-* | wc -l | tr -d ' ')" "one backup next to settings.json"
   cmp -s "$cl".track-backup-* "$TEST_ROOT_REAL/cl.orig" || fail "the backup differs from the original"
@@ -2400,7 +2403,8 @@ test_ticket11_session_start_names_the_running_timer_of_its_root_without_the_netw
   assert_eq "" "$(<"$OUT")" "outside every root: nothing"
   tick_at 09:25:00
   TRACK_NOW_T="$(tstamp 09:26:00)" run_in "$P/pradera" context --source claude
-  assert_eq "" "$(<"$OUT")" "after the idle stop: nothing"
+  assert_not_in "$OUT" "has been running" "after the idle stop: no running timer"
+  assert_in "$OUT" "describe --propose" "but the block that ended waits for a description"
   assert_eq 0 "$RC" "never fails"
   printf '{broken' >"$STATE_FILE"
   TRACK_NOW_T="$(tstamp 09:27:00)" run_in "$P/pradera" context --source claude
@@ -2420,6 +2424,210 @@ assert d["ProgramArguments"][-1].endswith('track" tick'), d["ProgramArguments"]
 assert "token" not in open(sys.argv[1]).read().lower()
 assert d["StandardOutPath"] == d["StandardErrorPath"] == "/dev/null"
 PY
+}
+
+# ---------------------------------------------------------------- ticket 24: the description of each block
+
+# describe_at TIME ARGS...: `track describe` in the pradera root at a synthetic instant.
+describe_at() { TRACK_NOW_T="$(tstamp "$1")" run_in "${SIG_DIR:-$P/pradera}" describe "${@:2}"; }
+entry_text() { sim_entries | jq -r --argjson id "$1" '.[] | select(.id == $id) | .description'; }
+
+test_ticket24_a_description_confirmed_while_running_rides_the_stop() {
+  reset_sim
+  sync_config true
+  start_at 09:00:00
+  quiet
+  describe_at 09:30:00 --propose "Revisão da política de admissão"
+  assert_eq 0 "$RC" "propose"
+  assert_in "$OUT" "Revisão da política de admissão" "the proposal is printed"
+  assert_in "$OUT" "describe --confirm" "with the command that confirms it"
+  assert_eq 0 "$(request_count)" "a proposal costs no request"
+  describe_at 09:31:00 --confirm
+  assert_eq 0 "$RC" "confirm"
+  assert_eq 0 "$(request_count)" "a confirmation while the timer runs costs no request"
+  TRACK_NOW_T="$(tstamp 10:00:00)" run_in "$P/pradera" stop
+  assert_eq 0 "$RC" "stop"
+  assert_eq 1 "$(mutations)" "one mutation"
+  assert_eq '[[22,"2026-12-03T12:00:00Z","2026-12-03T13:00:00Z",3600]]' "$(track_entries)" "the end is 10:00"
+  assert_eq "Revisão da política de admissão" "$(entry_text 1)" "and the confirmed description rode along"
+}
+
+test_ticket24_the_command_refuses_secrets_long_or_multiline_text_without_recording_it() {
+  reset_sim
+  sync_config true
+  start_at 09:00:00
+  quiet
+  local long bad ok="Revisão da política de admissão"
+  long="$(printf 'abcdefg %.0s' $(seq 15))x"
+  for bad in "$long" $'duas\nlinhas' "chave AKIAIOSFODNN7EXAMPLE" "role arn:aws:iam::1234:role/x" "conta 123456789012 migrada" \
+    "falei com ana@exemplo.com" "clone https://usuario:senha@host.example/repo" "password=hunter2" \
+    "hash 0123456789abcdef0123456789abcdef01234567" "ghp_abcdefghijklmnopqrstuvwxyz0123456789"; do
+    describe_at 09:30:00 --propose "$bad"
+    assert_eq 1 "$RC" "a proposal is refused: ${bad:0:30}"
+    assert_not_in "$ERR" "$bad" "the refusal never repeats the text"
+    describe_at 09:31:00 --confirm --text "$bad"
+    assert_eq 1 "$RC" "an edited text is refused too: ${bad:0:30}"
+  done
+  assert_eq null "$(state_q '.blocks // null')" "nothing was recorded"
+  assert_eq 0 "$(request_count)" "and nothing was sent"
+  describe_at 09:30:00 --propose "$(printf 'abcdefg %.0s' $(seq 15))"
+  assert_eq 0 "$RC" "exactly 120 characters pass"
+  describe_at 09:31:00 --propose "$ok"
+  assert_eq 0 "$RC" "a plain sentence passes"
+}
+
+test_ticket24_an_idle_stop_carries_a_description_confirmed_before_it_in_the_same_update() {
+  reset_sim
+  sync_config true
+  start_at 09:00:00
+  agent_at 09:10:00
+  agent_at 09:20:00
+  describe_at 09:25:00 --propose "Revisão da política de admissão"
+  describe_at 09:26:00 --confirm
+  quiet
+  tick_at 09:31:00
+  assert_eq 1 "$(mutations)" "one mutation: the stop with the text"
+  assert_eq '[[22,"2026-12-03T12:00:00Z","2026-12-03T12:20:00Z",1200]]' "$(track_entries)" "the end is the last activity"
+  assert_eq "Revisão da política de admissão" "$(entry_text 1)" "and the confirmed description is on it"
+  quiet
+  describe_at 09:40:00 --propose "outra"
+  assert_eq 1 "$RC" "nothing is left to describe"
+  assert_eq 0 "$(mutations)" "and no request is made for it"
+}
+
+test_ticket24_an_idle_block_without_a_proposal_is_pending_and_one_update_carries_only_its_description() {
+  reset_sim
+  sync_config true
+  start_at 09:00:00
+  sim __edit '{"id":1,"tags":["remote"]}'
+  agent_at 09:10:00
+  agent_at 09:20:00
+  tick_at 09:31:00
+  status_at 09:32:00
+  assert_in "$OUT" "no description yet" "status shows the pending block"
+  TRACK_NOW_T="$(tstamp 09:33:00)" run_in "$P/pradera" context --source claude
+  assert_in "$OUT" "describe --propose" "the session context asks for a proposal"
+  assert_in "$OUT" "never confirm" "and says the person confirms"
+  TRACK_NOW_T="$(tstamp 09:33:00)" run_in "$P/pradera" context --pending --source claude
+  assert_in "$OUT" "describe --propose" "the prompt hook prints the same pending line"
+  TRACK_NOW_T="$(tstamp 09:33:00)" run_in "$P/birchco" context --pending --source claude
+  assert_eq "" "$(<"$OUT")" "another project: nothing"
+  quiet
+  describe_at 09:40:00 --propose "Revisão da política de admissão"
+  assert_eq 0 "$(request_count)" "a proposal costs no request"
+  assert_eq "Consultoria de infraestrutura" "$(entry_text 1)" "an unconfirmed proposal changes nothing"
+  status_at 09:41:00
+  assert_in "$OUT" "awaiting confirmation" "status shows the proposal"
+  TRACK_NOW_T="$(tstamp 09:33:00)" run_in "$P/pradera" context --pending --source claude
+  assert_eq "" "$(<"$OUT")" "a proposed block is not asked for again"
+  quiet
+  describe_at 09:42:00 --confirm
+  assert_eq 0 "$RC" "confirm"
+  assert_eq 1 "$(request_count)" "one request"
+  assert_eq 1 "$(count_req PUT)" "an update"
+  jq -s -e '.[0].body | .description == "Revisão da política de admissão" and .start == "2026-12-03T12:00:00Z" and .stop == "2026-12-03T12:20:00Z" and .project_id == 22 and .tags == ["remote"]' "$REQUEST_LOG" >/dev/null \
+    || fail "the update must carry the description and keep start, end, project and tags"
+  assert_eq '[[22,"2026-12-03T12:00:00Z","2026-12-03T12:20:00Z",1200]]' "$(track_entries)" "the entry keeps its times"
+  status_at 09:43:00
+  assert_not_in "$OUT" "description:" "nothing pending after it landed"
+}
+
+test_ticket24_an_entry_that_is_not_track_own_is_never_described() {
+  reset_sim
+  sync_config true
+  sim __manual '{"project_id":22,"start":"2026-12-03T12:00:00Z"}'
+  quiet
+  describe_at 09:30:00 --propose "Revisão da política de admissão"
+  assert_eq 1 "$RC" "a timer from the phone or the web has no block of ours"
+  describe_at 09:31:00 --confirm --text "Revisão da política de admissão"
+  assert_eq 1 "$RC" "nor can a text be confirmed for it"
+  describe_at 09:32:00 --confirm --text "Revisão da política de admissão" --id 1
+  assert_eq 1 "$RC" "nor can its id be named"
+  assert_eq 0 "$(request_count)" "no request at all"
+  assert_eq false "$(sim_entries | jq '.[0] | has("description")')" "the entry is untouched"
+  sim __reset
+  write_state '{"activity":{"closed":[{"project_id":22,"start":"2026-12-03T12:00:00Z","end":"2026-12-03T12:30:00Z","reason":"pause"}]}}'
+  sync_at 10:00:00
+  quiet
+  describe_at 10:01:00 --confirm --text "Revisão da política de admissão" --id 1
+  assert_eq 1 "$RC" "an entry the sync published is out of reach"
+  assert_eq 0 "$(request_count)" "with no request"
+}
+
+test_ticket24_a_proposal_that_was_not_confirmed_is_never_sent() {
+  reset_sim
+  sync_config true
+  start_at 09:00:00
+  describe_at 09:30:00 --propose "Revisão da política de admissão"
+  quiet
+  TRACK_NOW_T="$(tstamp 10:00:00)" run_in "$P/pradera" stop
+  assert_eq 0 "$(count_req PUT)" "the plain stop, no update"
+  assert_eq 1 "$(count_req PATCH)" "as before"
+  assert_not_in "$REQUEST_LOG" "Revisão" "the proposal is in no request"
+  assert_eq "Consultoria de infraestrutura" "$(entry_text 1)" "the block keeps the mapped description"
+  status_at 10:01:00
+  assert_in "$OUT" "awaiting confirmation" "and it still waits for the person"
+}
+
+test_ticket24_a_confirmation_under_observation_or_a_quota_wait_is_local_and_sent_later() {
+  reset_sim
+  sync_config true
+  start_at 09:00:00
+  agent_at 09:10:00
+  tick_at 09:31:00
+  sync_config false
+  quiet
+  describe_at 09:40:00 --propose "Revisão da política de admissão"
+  describe_at 09:41:00 --confirm
+  assert_eq 0 "$RC" "confirm in observation"
+  assert_eq 0 "$(request_count)" "zero requests"
+  assert_eq true "$(state_q '.blocks[0].confirmed')" "the confirmation is recorded"
+  sync_config true
+  tick_at 09:42:00
+  assert_eq 1 "$(mutations)" "the next permitted tick sends it"
+  assert_eq "Revisão da política de admissão" "$(entry_text 1)" "only the confirmed text"
+  assert_eq '[[22,"2026-12-03T12:00:00Z","2026-12-03T12:10:00Z",600]]' "$(track_entries)" "times kept"
+  quiet
+  tick_at 09:43:00
+  assert_eq 0 "$(request_count)" "and nothing again"
+  # a quota wait
+  reset_sim
+  sync_config true
+  start_at 10:00:00
+  agent_at 10:10:00
+  tick_at 10:31:00
+  write_state "$(jq -c '.access = {cause: "quota", since: "2026-12-03T13:40:00Z", until: "2026-12-03T14:30:00Z"}' "$STATE_FILE")"
+  quiet
+  describe_at 10:40:00 --propose "Reunião de alinhamento"
+  describe_at 10:41:00 --confirm
+  assert_eq 0 "$RC" "confirm during a quota wait"
+  assert_eq 0 "$(request_count)" "zero requests"
+  tick_at 10:50:00
+  assert_eq 0 "$(request_count)" "the tick waits too"
+  tick_at 11:31:00
+  assert_eq 1 "$(mutations)" "after the reset: one update"
+  assert_eq "Reunião de alinhamento" "$(entry_text 1)" "with the confirmed text"
+}
+
+test_ticket24_a_lost_answer_to_the_description_update_is_read_before_it_is_sent_again() {
+  reset_sim
+  sync_config true
+  start_at 09:00:00
+  agent_at 09:10:00
+  tick_at 09:31:00
+  describe_at 09:40:00 --propose "Revisão da política de admissão"
+  quiet
+  sim __drop
+  describe_at 09:41:00 --confirm
+  assert_eq 1 "$RC" "the answer was lost"
+  assert_eq 1 "$(count_req PUT)" "one update was sent"
+  assert_eq "Revisão da política de admissão" "$(entry_text 1)" "and it landed"
+  describe_at 09:42:00 --confirm
+  assert_eq 0 "$RC" "the retry"
+  assert_eq 1 "$(count_req PUT)" "reads first and does not send it again"
+  assert_in "$OUT" "already applied" "and says so"
+  status_at 09:43:00
+  assert_not_in "$OUT" "description:" "nothing pending"
 }
 
 test_no_automatic_put_or_delete_in_the_whole_suite() {
@@ -2532,6 +2740,14 @@ run_test "ticket 11 an entry that is not ours to read is not ours" test_ticket11
 run_test "ticket 11 a refused update tells the person and never blocks the sync" test_ticket11_a_refused_update_tells_the_person_and_never_blocks_the_sync
 run_test "ticket 11 a manual block still lets the tick stop our own idle timer" test_ticket11_a_manual_block_still_lets_the_tick_stop_our_own_idle_timer
 run_test "ticket 11 the 30 s throttle never stops before the limit of real silence" test_ticket11_the_30_second_throttle_never_stops_before_the_limit_of_real_silence
+run_test "ticket 24 a description confirmed while running rides the stop" test_ticket24_a_description_confirmed_while_running_rides_the_stop
+run_test "ticket 24 the command refuses secrets, long and multiline text without recording it" test_ticket24_the_command_refuses_secrets_long_or_multiline_text_without_recording_it
+run_test "ticket 24 an idle stop carries a description confirmed before it in the same update" test_ticket24_an_idle_stop_carries_a_description_confirmed_before_it_in_the_same_update
+run_test "ticket 24 an idle block without a proposal is pending and one update carries only its description" test_ticket24_an_idle_block_without_a_proposal_is_pending_and_one_update_carries_only_its_description
+run_test "ticket 24 an entry that is not track's own is never described" test_ticket24_an_entry_that_is_not_track_own_is_never_described
+run_test "ticket 24 a proposal that was not confirmed is never sent" test_ticket24_a_proposal_that_was_not_confirmed_is_never_sent
+run_test "ticket 24 a confirmation under observation or a quota wait is local and sent later" test_ticket24_a_confirmation_under_observation_or_a_quota_wait_is_local_and_sent_later
+run_test "ticket 24 a lost answer to the description update is read before it is sent again" test_ticket24_a_lost_answer_to_the_description_update_is_read_before_it_is_sent_again
 run_test "no automatic PUT or DELETE anywhere in the suite" test_no_automatic_put_or_delete_in_the_whole_suite
 
 printf '1..%s\n' "$TEST_NUMBER"
