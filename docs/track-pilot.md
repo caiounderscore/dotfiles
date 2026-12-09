@@ -129,8 +129,14 @@ root, and restarts on the next activity there. Rules, all local until there is s
   `~/.agents/state/track/` with no network, and nothing otherwise. Codex gets the same `SessionStart` line (its repository
   hooks file shows that event); `PostToolUse` and `Stop` are not added for Codex because that file does not show them.
   None of these opens an interval: they only keep the timer alive.
-- Failures of the tick (provider down, quota) are silent: the agent's output goes to `/dev/null`. `track status` and the
-  prompt indicator show a recorded quota, rejected credential or locked Keychain.
+- A signal that ends a silence longer than `idle_seconds` (the Mac slept, a tick was lost) never extends the timer over
+  the silence: the next tick stops at the old last activity and restarts at that signal. A restart more than
+  `idle_seconds` after its activity (a quota wait, a failure) is dropped with a notice; use `track start`. A manual timer
+  or `track resume` also drops the chance of an automatic restart. A timer from before this feature is never ended
+  before the first tick that saw it.
+- A failing tick (provider down, a refused update) starts the sync cooldown (`sync_cooldown_seconds`): one attempt per
+  cooldown, not one per minute. The agent's output goes to `/dev/null`, so `track status` shows `tick: last run HH:MM`,
+  the last error, and a WARNING when a timer runs and the last run is over 5 minutes old (the clock is not loaded).
 - `track auto disable` does not stop the tick: it governs publishing of closed intervals, not this timer.
 
 ### Install

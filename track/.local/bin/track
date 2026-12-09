@@ -595,7 +595,10 @@ def begin(cfg, prov, state, entry, at_time=None):
     try:
         made = send(cfg, prov, "POST", "/workspaces/%s/time_entries" % cfg["workspace_id"], body)
     except Fail as err:
-        raise Fail("%s; the start may or may not have been recorded and the next track command will reconcile it" % err)
+        if isinstance(err, (Quota, Rejected, Keychain)):  # definite, and the callers record them by type
+            raise
+        err.args = ("%s; the start may or may not have been recorded and the next track command will reconcile it" % err,)
+        raise
     if made:
         state["cli_timer"] = {"id": made["id"], "project_id": entry["project_id"], "start": start}
         state.pop("pending", None)
@@ -1060,14 +1063,23 @@ def signal_action(ev, auto=True):
     return action
 
 
-def note_idle(state, ev):
+def note_idle(cfg, state, ev):
     """Keep-alive for the timer track started: the latest activity of each project, and the first one after an idle stop
-    (what restarts the timer). Needs no foreground and no tab: an agent working in the background counts."""
+    (what restarts the timer). Needs no foreground and no tab: an agent working in the background counts.
+    A signal that ends a silence of idle_seconds or more (sleep, a lost tick) is a resumption, not activity: it never
+    extends the timer back over the silence; the next tick stops at the old last activity and restarts at the signal."""
     pid, t = ev.get("pid"), ev["t"]
     if pid is None or ev["kind"] not in ACTIVE_KINDS:
         return False
     changed, seen, stop = False, state.setdefault("last_active", {}), state.get("idle_stop")
-    if t > seen.get(str(pid), ""):  # utc() strings sort in time order
+    mine, old = state.get("cli_timer") or {}, seen.get(str(pid))
+    ref = max([at(x) for x in (mine.get("start"), old) if x], default=None)
+    silent = bool(ref) and mine.get("project_id") == pid and (
+        bool(stop) and not stop.get("settled") or not stop and (at(t) - ref).total_seconds() > idle_limit(cfg))
+    if silent:
+        if not stop and "resume" not in mine:
+            mine["resume"], changed = t, True
+    elif old is None or (t > old and (at(t) - at(old)).total_seconds() >= 30):  # utc() strings sort in time order
         seen[str(pid)], changed = t, True
     if stop and stop["project_id"] == pid and t > stop["stop"] and "resume" not in stop:
         stop["resume"], changed = t, True
@@ -1080,7 +1092,7 @@ def run_events(cfg, state, live=None, final=None):
     events = sorted(spooled + ([live] if live else []), key=lambda e: e["t"])
     changed = False
     for i, ev in enumerate(events):
-        changed |= note_idle(state, ev)
+        changed |= note_idle(cfg, state, ev)
         changed |= evolve(cfg, state, at(ev["t"]), signal_action(ev, state.get("auto", True) is not False),
                          focus=i == 0 or (final is None and i == len(events) - 1))  # a pause seen before the batch ends the interval first
     if final:
@@ -1142,7 +1154,7 @@ def cmd_signal(cfg, args):
         with state_lock(timeout=0.3):
             run_events(cfg, load_state(), live=ev)
     except Busy:
-        if ev["kind"] in WORK_KINDS + ("exit",):
+        if ev["kind"] in ACTIVE_KINDS + ("exit",):
             spool_signal(ev)
     return 0
 
@@ -1307,6 +1319,7 @@ def manual_block(state):
 
 
 def block_manual(state, why):
+    state.pop("idle_stop", None)  # the time is someone else's now: no automatic restart, however late
     if not state.get("external"):  # an on-site visit already owns the time; the manual cause is in the windows
         state["external"] = {"kind": "manual", "since": utc(provider_now()), "reason": why}
         end_block(state.setdefault("activity", {}), None, "manual", gap=True)  # the next signal opens a new interval
@@ -1731,6 +1744,7 @@ def cmd_auto(cfg, args):
     if args.mode == "disable":
         iv = (state.get("activity") or {}).get("interval")
         print("automatic starts: off; manual entries and items to review are untouched")
+        print("idle stop and restart of the timer track started stay active (track tick does not depend on auto)")
         if iv:
             print("in progress: %s since %s stays local when it closes; track sync or track auto enable publishes it"
                   % (label(cfg, iv["project_id"]), local_time(cfg, iv["start"])))
@@ -2021,6 +2035,7 @@ def cmd_status(cfg, args):
         run_events(cfg, state, final=(now(), None))
     print_activity(cfg, state)
     print_sync(cfg, state)
+    print_tick(cfg, state)
     if state.get("manual_pause"):
         try:
             age = elapsed(state["manual_pause"]["paused_at"])
@@ -2129,6 +2144,7 @@ def flag_visit_exit(state, cur):
 
 def cmd_resume(cfg, args):
     prov, state = Provider(cfg), load_state()
+    forget_idle(state)
     pause = state.get("manual_pause")
     cur = current_for_start(prov, state)
     if cur and not owned(state, cur):
@@ -2196,12 +2212,15 @@ def idle_over(cfg, state, t):
 
 
 def stop_idle(cfg, prov, state, cur):
-    """Ends the owned timer `cur` at its last activity, never before its start nor after now."""
+    """Ends the owned timer `cur` at its last activity, never before its start nor after now. The update carries every
+    field the entry has now, so nothing is lost if the provider treats it as a replacement."""
     seen = (state.get("last_active") or {}).get(str(cur["project_id"]))
     end = min(max([parse_time(cur["start"])] + ([at(seen)] if seen else [])), now())
-    body = {k: cur[k] for k in ("workspace_id", "project_id", "description", "tags", "billable") if k in cur}
+    body = {k: cur[k] for k in ("workspace_id", "project_id", "task_id", "description", "tags", "tag_ids", "billable") if k in cur}
     body.update(start=cur["start"], stop=utc(end), duration=int((end - parse_time(cur["start"])).total_seconds()))
     state["idle_stop"] = {"id": cur["id"], "project_id": cur["project_id"], "stop": utc(end)}
+    if state["cli_timer"].get("resume"):  # activity that ended a long silence: the restart's start
+        state["idle_stop"]["resume"] = state["cli_timer"]["resume"]
     save_state(state)  # before the update: after a lost answer the next tick finds it
     try:
         send(cfg, prov, "PUT", "/workspaces/%s/time_entries/%s" % (cur["workspace_id"], cur["id"]), body)
@@ -2233,6 +2252,12 @@ def restart_idle(cfg, prov, state, cur):
             block_manual(state, foreign_why(cfg, cur))
         save_state(state)
         return
+    elif (now() - at(stop["resume"])).total_seconds() > idle_limit(cfg):  # a quota wait or a failure made it late
+        state.pop("idle_stop")
+        save_state(state)
+        notify("track: the automatic restart for the activity at %s was not done (too long ago); use track start"
+               % local_time(cfg, stop["resume"]))
+        return
     else:
         try:
             begin(cfg, prov, state, entry, at(stop["resume"]))
@@ -2247,38 +2272,56 @@ def restart_idle(cfg, prov, state, cur):
 
 
 def cmd_tick(cfg, args):
+    """Returns None, or the text of the wait that held the tick back."""
     state = load_state()
     run_events(cfg, state, final=(now(), None))  # spooled signals first: their activity counts
     mine, stop = state.get("cli_timer"), state.get("idle_stop") or {}
+    key = str((mine or {}).get("project_id"))
+    if mine and not mine.get("start") and key not in (state.get("last_active") or {}):
+        # A timer from before the idle clock has no reference: it is never ended before the first instant seen here.
+        state.setdefault("last_active", {})[key] = utc(now())
+        save_state(state)
+    if manual_block(state):  # the time is the person's: nothing restarts later
+        if state.pop("idle_stop", None) is not None:
+            save_state(state)
+        return None
     unsettled = bool(stop) and not stop.get("settled")
     idle = bool(mine) and not unsettled and idle_over(cfg, state, now())
     restart = bool(stop.get("settled") and stop.get("resume"))
-    if manual_block(state) or not (unsettled or idle or restart):
-        return 0
+    if not (unsettled or idle or restart):
+        if state.pop("idle_preview", None) is not None:
+            save_state(state)
+        return None
     if not writing(cfg):  # preview only: no read, no request
         if idle:
             seen = (state.get("last_active") or {}).get(str(mine["project_id"])) or mine.get("start")
             print("observation: the timer would stop at %s, its last activity" % (local_time(cfg, seen) if seen else "?"))
-            state["idle_preview"] = {"at": utc(now())}
-            save_state(state)
-        return 0
+            if state.get("idle_preview") != {"stop": seen}:
+                state["idle_preview"] = {"stop": seen}
+                save_state(state)
+        return None
     hold = access_hold(cfg, state, True)
     if hold:
         print("tick: %s" % hold)  # the stop stays pending, still ending at the last activity
-        return 0
+        return hold
     prov = Provider(cfg)
     cur = current_timer(prov, state)
     if cur and foreign_timer(state, cur):  # a timer track did not start: never stopped, never restarted
         block_manual(state, foreign_why(cfg, cur))
-        state.pop("idle_stop", None)
         save_state(state)
-        return 0
+        return None
     running = bool(cur) and owned(state, cur)
-    if unsettled and not running:  # the update landed although its answer was lost
-        settle_stop(cfg, state)
-    elif unsettled:  # it did not land: forget it and judge again
+    if unsettled and running:  # the update did not land: forget it and judge again
         state.pop("idle_stop")
         save_state(state)
+    elif unsettled:  # the entry is not running: was it our update or the person's?
+        row = prov.call("GET", "/me/time_entries/%s" % stop["id"])
+        if isinstance(row, dict) and row.get("stop") and parse_time(row["stop"]) == at(stop["stop"]):
+            settle_stop(cfg, state)
+        else:  # ended or moved by someone else: theirs, never restarted
+            state.pop("idle_stop")
+            state.pop("cli_timer", None)
+            save_state(state)
     if state.get("cli_timer") and not running:  # ended elsewhere: the person's own stop never restarts
         state.pop("cli_timer")
         save_state(state)
@@ -2290,7 +2333,61 @@ def cmd_tick(cfg, args):
     stop = state.get("idle_stop") or {}
     if stop.get("settled") and stop.get("resume"):
         restart_idle(cfg, prov, state, cur)
+    return None
+
+
+def note_tick(error, keep=False):
+    """The last run and last error of the tick, for `track status`: a small file apart from the state; never raises.
+    Only the cleaned, truncated message is kept (no payload, no credential reaches an error text)."""
+    with contextlib.suppress(OSError, ValueError, Fail):
+        path = os.path.join(state_dir(), "tick")
+        if keep:
+            with contextlib.suppress(OSError, ValueError, AttributeError), open(path) as fh:
+                error = json.load(fh).get("error")
+        os.makedirs(state_dir(), mode=0o700, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=state_dir(), prefix=".tick-")
+        with os.fdopen(fd, "w") as fh:
+            json.dump({"at": utc(now()), "error": clean(error)[:200] if error else None}, fh)
+        os.replace(tmp, path)
+
+
+def run_tick(cfg, args):
+    """One tick under the state lock. A failure that is not a quota, credential or Keychain answer starts the same
+    cooldown a sync would, so a persistent error costs one attempt per cooldown, not one per minute."""
+    err = held = None
+    try:
+        with state_lock(timeout=knob(cfg, "tick_lock_wait_seconds", 10, 0, 600)):
+            held = cmd_tick(cfg, args)
+    except Busy:
+        return 0  # the next minute tries again
+    except Fail as caught:
+        err = caught
+    note_tick(str(err) if err else None, keep=bool(held))
+    if err is not None:
+        if isinstance(err, (Transient, Refused)):
+            with contextlib.suppress(Fail, OSError):
+                record_access(cfg, *access_for(cfg, err), timeout=1)
+        raise err
     return 0
+
+
+def print_tick(cfg, state):
+    try:
+        with open(os.path.join(state_dir(), "tick")) as fh:
+            info = json.load(fh)
+        last = at(info["at"])
+    except (OSError, ValueError, KeyError, TypeError, Fail):
+        info = None
+    running = bool(state.get("cli_timer"))
+    if info is None:
+        if running:
+            print("tick: never ran; the idle clock is not loaded (see docs/track-pilot.md)")
+        return
+    print("tick: last run %s" % local_time(cfg, info["at"]))
+    if info.get("error"):
+        print("tick: last error: %s" % clean(info["error"]))
+    if running and (now() - last).total_seconds() > 300:
+        print("tick: WARNING last run over 5 minutes ago while a timer runs; the idle clock may be stopped")
 
 
 def cmd_add(cfg, args):
@@ -2906,11 +3003,7 @@ def main(argv):
                 return 0  # no map: nothing to show, nothing to say in a prompt
         cfg = load_config()
         if args.cmd == "tick":
-            try:
-                with state_lock(timeout=knob(cfg, "tick_lock_wait_seconds", 10, 0, 600)):
-                    return cmd_tick(cfg, args)
-            except Busy:
-                return 0  # the next minute tries again
+            return run_tick(cfg, args)
         if args.cmd in MUTATING:
             with contextlib.ExitStack() as locks:
                 if args.cmd == "add" and writing(cfg):  # sync.lock first, as sync takes it, so a sync's stale read cannot publish the same span again

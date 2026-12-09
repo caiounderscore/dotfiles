@@ -199,6 +199,8 @@ class H(BaseHTTPRequestHandler):
         if p == "/me/time_entries/current":
             time.sleep(st["delay"])
             return self.reply(200, next((e for e in entries if e["stop"] is None and e.get("id") not in st["hide"]), None))
+        if p.startswith("/me/time_entries/") and method == "GET":  # one entry by id (current is answered above)
+            return self.reply(200, next((e for e in entries if str(e.get("id")) == p.split("/")[-1]), None))
         if p == "/me" and method == "GET": return self.reply(200, dict(id=7, default_workspace_id=WID, beginning_of_week=1))
         if p == "/me/time_entries" and method == "GET":
             rows = [e for e in entries if e.get("id") not in st["hide"]]
@@ -301,7 +303,7 @@ mutations() { jq -s '[.[] | select(.method != "GET")] | length' "$REQUEST_LOG"; 
 sim_entries() { curl -fsS "$SIM_URL/__entries"; }
 count_req() { jq -s --arg m "$1" '[.[] | select(.method == $m)] | length' "$REQUEST_LOG"; }
 write_state() { mkdir -p -- "$(dirname -- "$STATE_FILE")"; chmod 700 "$(dirname -- "$STATE_FILE")"; printf '%s\n' "$1" >"$STATE_FILE"; }
-reset_sim() { sim __reset; : >"$REQUEST_LOG"; rm -f "$STATE_FILE" "$REQUEST_LOG.person"; }
+reset_sim() { sim __reset; : >"$REQUEST_LOG"; rm -f "$STATE_FILE" "$REQUEST_LOG.person" "$(dirname -- "$STATE_FILE")/tick"; }
 
 # ---------------------------------------------------------------- fixtures
 
@@ -1956,9 +1958,9 @@ test_ticket11_a_restart_whose_answer_was_lost_is_adopted_not_repeated() {
   sim __drop
   tick_at 10:00:30
   assert_eq 1 "$RC" "the answer to the start was lost"
-  tick_at 10:01:30
-  assert_eq 0 "$RC" "the next tick adopts the entry it can see"
-  tick_at 10:02:30
+  tick_at 10:06:00
+  assert_eq 0 "$RC" "the first tick after the cooldown adopts the entry it can see"
+  tick_at 10:07:00
   assert_eq 1 "$(count_req POST)" "one start in all"
   assert_eq null "$(state_q '.idle_stop // null')" "the restart is over for good"
   assert_eq 1 "$(wc -l <"$NOTIFY_LOG" | tr -d ' ')" "announced once"
@@ -2021,6 +2023,7 @@ test_ticket11_observation_and_a_quota_wait_cost_no_request_and_the_stop_waits_fo
   reset_sim
   sync_config true
   start_at 09:00:00
+  agent_at 09:10:00
   agent_at 09:20:00
   sync_config false   # the person turned writing off with the timer running
   quiet
@@ -2047,6 +2050,7 @@ test_ticket11_a_lost_answer_to_the_stop_is_settled_by_a_read_never_by_a_second_s
   reset_sim
   sync_config true
   start_at 09:00:00
+  agent_at 09:10:00
   agent_at 09:20:00
   quiet
   sim __drop
@@ -2054,14 +2058,178 @@ test_ticket11_a_lost_answer_to_the_stop_is_settled_by_a_read_never_by_a_second_s
   assert_eq 1 "$RC" "the answer was lost"
   assert_eq 1 "$(count_req PUT)" "one update was sent"
   assert_eq '[[22,"2026-12-03T12:00:00Z","2026-12-03T12:20:00Z",1200]]' "$(track_entries)" "and it landed"
-  tick_at 09:32:00
-  assert_eq 0 "$RC" "the next tick settles it"
+  local n
+  n=$(request_count)
+  tick_at 09:33:00
+  assert_eq "$n" "$(request_count)" "inside the cooldown the failed tick costs nothing"
+  tick_at 09:37:00
+  assert_eq 0 "$RC" "the first tick after the cooldown settles it"
   assert_eq 1 "$(count_req PUT)" "no second update"
   assert_eq 0 "$(count_req POST)" "and no restart without activity"
   assert_eq true "$(state_q '.idle_stop.settled')" "recorded as settled"
-  tick_at 09:33:00
+  tick_at 09:38:00
   assert_eq 1 "$(count_req PUT)" "still one"
   assert_eq 0 "$(count_req POST)" "still no restart"
+}
+
+test_ticket11_a_stop_the_person_changed_meanwhile_is_not_ours_and_restarts_nothing() {
+  reset_sim
+  sync_config true
+  start_at 09:00:00
+  agent_at 09:10:00
+  agent_at 09:20:00
+  sim __drop
+  tick_at 09:31:00
+  sim __edit '{"id":1,"stop":"2026-12-03T12:25:00Z","duration":1500}'  # the person moved the end on the web
+  sig 09:33:00 claude prompt /dev/ttys053
+  quiet
+  tick_at 09:37:00
+  assert_eq 0 "$RC" "the tick reads the entry"
+  assert_eq null "$(state_q '.idle_stop // null')" "a stop that is not the recorded one is not ours: forgotten"
+  assert_eq 0 "$(count_req POST)" "no restart"
+  tick_at 09:50:00
+  assert_eq 0 "$(count_req POST)" "still none"
+}
+
+test_ticket11_a_signal_after_a_long_silence_never_bills_the_silence() {
+  reset_sim
+  sync_config true
+  start_at 09:00:00
+  agent_at 09:10:00
+  agent_at 09:20:00
+  sig 14:00:00 claude prompt /dev/ttys053   # the Mac slept; no tick ran in between
+  assert_eq '"2026-12-03T12:20:00Z"' "$(state_q '.last_active["22"]')" "the silence is not activity"
+  tick_at 14:00:30
+  assert_eq '[[22,"2026-12-03T12:00:00Z","2026-12-03T12:20:00Z",1200],[22,"2026-12-03T17:00:00Z",null,-1]]' "$(track_entries)" \
+    "stopped at 09:20 and restarted at 14:00"
+}
+
+test_ticket11_a_timer_from_before_the_upgrade_is_never_ended_before_the_tick_saw_it() {
+  reset_sim
+  sync_config true
+  start_at 09:00:00
+  jq 'del(.cli_timer.start, .last_active)' "$STATE_FILE" >"$STATE_FILE.new" && mv "$STATE_FILE.new" "$STATE_FILE"
+  quiet
+  tick_at 14:00:00
+  assert_eq 0 "$(mutations)" "nothing to stop on the first sight"
+  assert_eq '"2026-12-03T17:00:00Z"' "$(state_q '.last_active["22"]')" "the first sight is the reference"
+  tick_at 14:05:00
+  assert_eq 0 "$(mutations)" "still inside the limit"
+  tick_at 14:11:00
+  assert_eq '[[22,"2026-12-03T12:00:00Z","2026-12-03T17:00:00Z",18000]]' "$(track_entries)" "it ends at the first sight, never at its own start"
+}
+
+test_ticket11_a_failing_tick_waits_for_the_cooldown_and_keeps_the_error_type() {
+  reset_sim
+  sync_config true
+  start_at 09:00:00
+  agent_at 09:10:00
+  agent_at 09:20:00
+  sim "__fail?code=400&methods=PUT"
+  quiet
+  tick_at 09:31:00
+  assert_eq 1 "$RC" "the refused update fails the tick"
+  assert_eq 1 "$(count_req PUT)" "one attempt"
+  local n
+  n=$(request_count)
+  tick_at 09:32:00
+  tick_at 09:35:00
+  assert_eq "$n" "$(request_count)" "no request until the cooldown ends"
+  status_at 09:35:30
+  assert_in "$OUT" "tick: last run 09:35" "status shows the last run"
+  assert_in "$OUT" "HTTP 400" "and its error"
+  sim "__fail?code=off"
+  tick_at 09:37:00
+  assert_eq 0 "$RC" "after the cooldown it tries again"
+  assert_eq '[[22,"2026-12-03T12:00:00Z","2026-12-03T12:20:00Z",1200]]' "$(track_entries)" "and stops at the last activity"
+  # A quota answer to the restart's POST stays a quota wait.
+  sig 10:00:00 claude prompt /dev/ttys053
+  sim "__fail?code=402&reset=3600&methods=POST"
+  tick_at 10:00:30
+  assert_eq '"quota"' "$(state_q .access.cause)" "the wait is recorded as quota"
+}
+
+test_ticket11_a_manual_block_discards_the_chance_of_a_late_restart() {
+  reset_sim
+  sync_config true
+  start_at 09:00:00
+  agent_at 09:10:00
+  agent_at 09:20:00
+  tick_at 09:31:00
+  sim __manual '{"project_id":22,"start":"2026-12-03T12:35:00Z"}'
+  status_at 09:36:00
+  assert_eq '"manual"' "$(state_q .external.kind)" "blocked"
+  assert_eq null "$(state_q '.idle_stop // null')" "the block drops the idle stop"
+  sig 09:40:00 claude prompt /dev/ttys053
+  sim __edit '{"id":2,"stop":"2026-12-03T12:50:00Z","duration":900}'
+  TRACK_NOW_T="$(tstamp 14:00:00)" run_in "$P/pradera" resume
+  quiet
+  tick_at 14:00:30
+  assert_eq 0 "$(count_req POST)" "no retroactive timer from 09:40"
+}
+
+test_ticket11_a_restart_that_comes_too_late_is_dropped_with_a_notice() {
+  reset_sim
+  sync_config true
+  start_at 09:00:00
+  agent_at 09:10:00
+  agent_at 09:20:00
+  tick_at 09:31:00
+  sig 10:00:00 claude prompt /dev/ttys053
+  sim "__fail?code=402&reset=3600"
+  status_at 10:01:00   # the quota wait runs until 11:01
+  sim "__fail?code=off"
+  quiet
+  tick_at 11:05:00
+  assert_eq 0 "$(count_req POST)" "an hour-old activity does not start a timer"
+  assert_in "$NOTIFY_LOG" "track start" "the person is told how to start it"
+  assert_eq null "$(state_q '.idle_stop // null')" "and the chance is gone"
+}
+
+test_ticket11_status_warns_when_the_idle_clock_has_not_run() {
+  reset_sim
+  sync_config true
+  start_at 09:00:00
+  status_at 09:03:00
+  assert_in "$OUT" "tick: never ran" "a running timer with no tick on record"
+  tick_at 09:04:00
+  status_at 09:20:00
+  assert_in "$OUT" "tick: last run 09:04" "the last run"
+  assert_in "$OUT" "WARNING" "older than five minutes with a timer running"
+}
+
+test_ticket11_the_stop_keeps_every_field_of_the_entry_and_the_hook_spools_agent_signals() {
+  reset_sim
+  sync_config true
+  start_at 09:00:00
+  sim __edit '{"id":1,"tag_ids":[5],"billable":true,"description":"Work"}'
+  agent_at 09:10:00
+  agent_at 09:10:10
+  assert_eq '"2026-12-03T12:10:00Z"' "$(state_q '.last_active["22"]')" "last_active is rewritten only after 30 s"
+  agent_at 09:10:40
+  assert_eq '"2026-12-03T12:10:40Z"' "$(state_q '.last_active["22"]')" "and then it moves"
+  local bg
+  python3 -I -c 'import fcntl, os, sys, time
+fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT)
+fcntl.flock(fd, fcntl.LOCK_EX)
+time.sleep(2)' "$(dirname -- "$STATE_FILE")/lock" &
+  bg=$!
+  sleep 0.5
+  agent_at 09:12:00
+  wait "$bg"
+  assert_in "$(dirname -- "$STATE_FILE")/spool" '"kind": "agent"' "a busy lock spools the agent signal"
+  quiet
+  tick_at 09:30:00
+  jq -s -e '.[] | select(.method == "PUT") | .body | .tag_ids == [5] and .billable == true and .description == "Work" and .workspace_id == 1000 and .project_id == 22 and has("tags")' "$REQUEST_LOG" >/dev/null \
+    || fail "the update dropped a field of the entry"
+  assert_eq '[[22,"2026-12-03T12:00:00Z","2026-12-03T12:12:00Z",720]]' "$(track_entries)" "the spooled signal counted: the stop is 09:12"
+}
+
+test_ticket11_auto_disable_says_the_idle_clock_stays_on() {
+  reset_sim
+  sync_config true
+  run_in "$P/pradera" auto disable
+  assert_in "$OUT" "idle stop and restart" "the message names what stays active"
 }
 
 # racing LABEL_A LABEL_B: runs the first command in the background (its provider read is delayed, so it holds the state
@@ -2071,6 +2239,7 @@ test_ticket11_a_tick_racing_a_stop_a_signal_or_a_sync_never_stops_twice_or_resta
   reset_sim
   sync_config true
   start_at 09:00:00
+  agent_at 09:10:00
   agent_at 09:20:00
   sim "__delay?s=1.5"
   (OUT="$o.1" ERR="$o.1e"; tick_at 09:31:00) &
@@ -2089,6 +2258,7 @@ test_ticket11_a_tick_racing_a_stop_a_signal_or_a_sync_never_stops_twice_or_resta
   reset_sim
   sync_config true
   start_at 09:00:00
+  agent_at 09:10:00
   agent_at 09:20:00
   sim "__delay?s=1.5"
   (OUT="$o.1" ERR="$o.1e"; TRACK_NOW_T="$(tstamp 09:31:00)" run_in "$P/pradera" stop) &
@@ -2107,6 +2277,7 @@ test_ticket11_a_tick_racing_a_stop_a_signal_or_a_sync_never_stops_twice_or_resta
   reset_sim
   sync_config true
   start_at 09:00:00
+  agent_at 09:10:00
   agent_at 09:20:00
   sim "__delay?s=1.5"
   (OUT="$o.1" ERR="$o.1e"; tick_at 09:31:00) &
@@ -2257,6 +2428,15 @@ run_test "ticket 11 a lost answer to the stop is settled by a read, never by a s
 run_test "ticket 11 a tick racing a stop, a signal or a sync never stops twice nor restarts after a manual stop" test_ticket11_a_tick_racing_a_stop_a_signal_or_a_sync_never_stops_twice_or_restarts_after_a_manual_stop
 run_test "ticket 11 session start names the running timer of its root without the network" test_ticket11_session_start_names_the_running_timer_of_its_root_without_the_network
 run_test "ticket 11 the LaunchAgent runs track tick every minute and holds no secret" test_ticket11_the_launch_agent_runs_track_tick_every_minute_and_holds_no_secret
+run_test "ticket 11 a stop the person changed meanwhile is not ours and restarts nothing" test_ticket11_a_stop_the_person_changed_meanwhile_is_not_ours_and_restarts_nothing
+run_test "ticket 11 a signal after a long silence never bills the silence" test_ticket11_a_signal_after_a_long_silence_never_bills_the_silence
+run_test "ticket 11 a timer from before the upgrade is never ended before the tick saw it" test_ticket11_a_timer_from_before_the_upgrade_is_never_ended_before_the_tick_saw_it
+run_test "ticket 11 a failing tick waits for the cooldown and keeps the error type" test_ticket11_a_failing_tick_waits_for_the_cooldown_and_keeps_the_error_type
+run_test "ticket 11 a manual block discards the chance of a late restart" test_ticket11_a_manual_block_discards_the_chance_of_a_late_restart
+run_test "ticket 11 a restart that comes too late is dropped with a notice" test_ticket11_a_restart_that_comes_too_late_is_dropped_with_a_notice
+run_test "ticket 11 status warns when the idle clock has not run" test_ticket11_status_warns_when_the_idle_clock_has_not_run
+run_test "ticket 11 the stop keeps every field and the hook spools agent signals" test_ticket11_the_stop_keeps_every_field_of_the_entry_and_the_hook_spools_agent_signals
+run_test "ticket 11 auto disable says the idle clock stays on" test_ticket11_auto_disable_says_the_idle_clock_stays_on
 run_test "no automatic PUT or DELETE anywhere in the suite" test_no_automatic_put_or_delete_in_the_whole_suite
 
 printf '1..%s\n' "$TEST_NUMBER"
