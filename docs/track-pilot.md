@@ -99,10 +99,66 @@ undocumented variables: record them in the table above before relying on them.
    anything added since. For each of `~/.claude/settings.json` and `~/.codex/hooks.json`, run
    `diff <file>.track-backup-<time> <file>` (`<time>` is the stamp in the backup name). If only track's entry differs,
    copy the backup over the file. Otherwise keep a copy of the current file (`cp <file> <file>.pre-undo`) and remove
-   only track's entries, which are the `UserPromptSubmit` hooks whose command starts with the text in `PREFIX` below
-   (`HOOK_PREFIX` in `track/.local/bin/track`):
-   `jq --arg p "$PREFIX" '.hooks.UserPromptSubmit |= (map(.hooks |= map(select(.command | startswith($p) | not))) | map(select(.hooks | length > 0)))' <file> > <file>.new && mv <file>.new <file>`
-   with `PREFIX='"$HOME/.local/bin/track" signal --source '` (literal text, single quotes).
+   only track's entries, which are the hooks (in every event: `UserPromptSubmit`, `PostToolUse`, `Stop` and
+   `SessionStart`) whose command starts with `PREFIX` or `CONTEXT` below (`HOOK_PREFIX` and `CONTEXT_PREFIX` in
+   `track/.local/bin/track`):
+   `jq --arg p "$PREFIX" --arg c "$CONTEXT" '.hooks |= with_entries(.value |= (map(.hooks |= map(select(.command | (startswith($p) or startswith($c)) | not))) | map(select(.hooks | length > 0))))' <file> > <file>.new && mv <file>.new <file>`
+   with `PREFIX='"$HOME/.local/bin/track" signal --source '` and `CONTEXT='"$HOME/.local/bin/track" context --source '`
+   (literal text, single quotes). An event left empty by this stays as `[]`, which both clients accept.
 3. Remove the `~/.track-hooks.zsh` link (`stow -D zsh` unlinks the whole package; unlink only that file if you want to
    keep the others) and open new tabs.
-4. Leave `"writing"` false. State stays in `~/.agents/state/track/`; it is untracked and safe to keep.
+4. Remove the idle clock too (see "Idle stop and restart" below): `launchctl bootout` and the Stow unlink.
+5. Leave `"writing"` false. State stays in `~/.agents/state/track/`; it is untracked and safe to keep.
+
+## Idle stop and restart (ticket 11)
+
+A timer started by `track start` stops itself after `idle_seconds` (default 600) without activity in its project's
+root, and restarts on the next activity there. Rules, all local until there is something to send:
+
+- Activity is any prompt, command, tool use or end of an agent turn whose working directory resolves to the timer's
+  project. An agent working without a prompt counts. Activity in another root, or outside every root, does not.
+- The stop ends the entry at the last activity (an explicit-end update of the entry track created; nothing else is
+  touched), and a macOS notice shows that time. A timer that track did not start (phone, web) is never stopped or
+  restarted; ticket 10's manual block still applies.
+- The next activity in the same project after an idle stop starts a new timer at that activity and says so. After
+  `track stop`, `track pause` or `track switch` nothing restarts by itself.
+- With `"writing": false`, `track tick` only prints a preview and makes no request. During a quota wait it makes no
+  request; the stop waits for the first tick after the reset and still ends at the last activity.
+- Hooks (`track setup --hooks`): Claude Code `PostToolUse` and `Stop` record activity; `SessionStart` prints one line
+  (project and start) into the session when the timer track started runs in the directory's project, read from
+  `~/.agents/state/track/` with no network, and nothing otherwise. Codex gets the same `SessionStart` line (its repository
+  hooks file shows that event); `PostToolUse` and `Stop` are not added for Codex because that file does not show them.
+  None of these opens an interval: they only keep the timer alive.
+- Failures of the tick (provider down, quota) are silent: the agent's output goes to `/dev/null`. `track status` and the
+  prompt indicator show a recorded quota, rejected credential or locked Keychain.
+- `track auto disable` does not stop the tick: it governs publishing of closed intervals, not this timer.
+
+### Install
+
+Run these yourself, in order, from the repository root. Nothing loads until the last command.
+
+```sh
+REPO_DIR=$(git rev-parse --show-toplevel)
+track setup --hooks
+track setup --hooks --apply
+stow --simulate --verbose=2 --no-folding --dir="$REPO_DIR" --target="$HOME" track
+stow --verbose=1 --no-folding --dir="$REPO_DIR" --target="$HOME" track
+plutil -lint ~/Library/LaunchAgents/dev.dotfiles.track-tick.plist
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.dotfiles.track-tick.plist
+launchctl print gui/$(id -u)/dev.dotfiles.track-tick | head -20
+```
+
+`track setup --hooks` is a preview with the exact entries; `--apply` backs each file up first. Open new Claude Code
+sessions afterwards. If `launchctl bootstrap` refuses the symlinked plist, copy it instead (`cp` into
+`~/Library/LaunchAgents/`) and undo with the same `bootout` plus removing that copy.
+
+### Undo
+
+```sh
+launchctl bootout gui/$(id -u)/dev.dotfiles.track-tick
+stow -D --no-folding --dir="$REPO_DIR" --target="$HOME" track
+```
+
+The second command unlinks the whole `track` package, including the CLI; to keep the CLI, delete only the link
+`~/Library/LaunchAgents/dev.dotfiles.track-tick.plist`. Then remove the hooks as in "Rollback" step 2. A timer that
+the clock stopped is an ordinary entry; nothing has to be repaired.

@@ -38,13 +38,20 @@ CREATED_WITH = "dotfiles-track"
 MANIFEST = ".task-workspace.json"
 MUTATING = {"start", "stop", "pause", "resume", "switch", "add", "auto"}
 SIGNAL_SOURCES = ("zsh", "claude", "codex")
-SIGNAL_KINDS = ("command", "prompt", "exit")
+SIGNAL_KINDS = ("command", "prompt", "exit", "agent")
 WORK_KINDS = ("command", "prompt")  # the only signals that prove interactive work
+ACTIVE_KINDS = WORK_KINDS + ("agent",)  # what keeps a running timer alive: an agent at work counts, but opens no block
 IDLE_SECONDS = 600
 FOCUS_HOLD = ("paused", "breakDue", "overlayActive")
 MAX_CANDIDATES = 20
 GENERIC_SUBMISSION = "generic shell submission"
 HOOK_PREFIX = '"$HOME/.local/bin/track" signal --source '
+CONTEXT_PREFIX = '"$HOME/.local/bin/track" context --source '
+# Per client, the events that carry track's entry and the subcommand each runs. Only events a client's own hooks file
+# is known to have: Codex's repository file shows SessionStart (and track already hooked its UserPromptSubmit), so no
+# PostToolUse or Stop is added there.
+HOOK_EVENTS = {"claude": (("UserPromptSubmit", "prompt"), ("PostToolUse", "agent"), ("Stop", "agent"), ("SessionStart", "context")),
+               "codex": (("UserPromptSubmit", "prompt"), ("SessionStart", "context"))}
 HOOK_FILES = (("claude", ".claude/settings.json"), ("codex", ".codex/hooks.json"))
 MAX_PAGES = 50
 PAGE_CAP = 1000
@@ -577,9 +584,9 @@ def stop_owned(cfg, prov, cur):
     send(cfg, prov, "PATCH", "/workspaces/%s/time_entries/%s/stop" % (cur["workspace_id"], cur["id"]))
 
 
-def begin(cfg, prov, state, entry):
+def begin(cfg, prov, state, entry, at_time=None):
     check_project(cfg, prov, entry)
-    start = utc(provider_now())
+    start = utc(at_time or provider_now())
     body = new_entry(cfg, entry, start=start, duration=-1)
     if writing(cfg):
         # Written before the POST: if the response is lost, the next command can recognise the entry.
@@ -590,8 +597,9 @@ def begin(cfg, prov, state, entry):
     except Fail as err:
         raise Fail("%s; the start may or may not have been recorded and the next track command will reconcile it" % err)
     if made:
-        state["cli_timer"] = {"id": made["id"], "project_id": entry["project_id"]}
+        state["cli_timer"] = {"id": made["id"], "project_id": entry["project_id"], "start": start}
         state.pop("pending", None)
+        state.pop("idle_stop", None)  # any start ends the chance of an automatic restart
         end_pause(state)
         save_state(state)
         print("started %s / %s" % (entry["client"], entry["project"]))
@@ -612,7 +620,7 @@ def current_timer(prov, state):
         return cur
     # The provider may omit created_with on reads; the exact start we sent is then the evidence.
     if sent_by_us(cur, pending):
-        state["cli_timer"] = {"id": cur["id"], "project_id": cur["project_id"]}
+        state["cli_timer"] = {"id": cur["id"], "project_id": cur["project_id"], "start": cur["start"]}
     save_state(state)
     return cur
 
@@ -1052,12 +1060,27 @@ def signal_action(ev, auto=True):
     return action
 
 
+def note_idle(state, ev):
+    """Keep-alive for the timer track started: the latest activity of each project, and the first one after an idle stop
+    (what restarts the timer). Needs no foreground and no tab: an agent working in the background counts."""
+    pid, t = ev.get("pid"), ev["t"]
+    if pid is None or ev["kind"] not in ACTIVE_KINDS:
+        return False
+    changed, seen, stop = False, state.setdefault("last_active", {}), state.get("idle_stop")
+    if t > seen.get(str(pid), ""):  # utc() strings sort in time order
+        seen[str(pid)], changed = t, True
+    if stop and stop["project_id"] == pid and t > stop["stop"] and "resume" not in stop:
+        stop["resume"], changed = t, True
+    return changed
+
+
 def run_events(cfg, state, live=None, final=None):
     """Applies spooled signals and the live one in time order, then `final` = (time, action); saves when changed."""
     files, spooled = take_spool(state)
     events = sorted(spooled + ([live] if live else []), key=lambda e: e["t"])
     changed = False
     for i, ev in enumerate(events):
+        changed |= note_idle(state, ev)
         changed |= evolve(cfg, state, at(ev["t"]), signal_action(ev, state.get("auto", True) is not False),
                          focus=i == 0 or (final is None and i == len(events) - 1))  # a pause seen before the batch ends the interval first
     if final:
@@ -1085,7 +1108,7 @@ def explicit_end(cfg, state, reason):
 def read_payload(args):
     """Agent hooks pass JSON on stdin. Only the working directory and a hash of the session id are kept; the rest,
     prompt included, is dropped here."""
-    if args.source == "zsh" or args.kind not in WORK_KINDS or sys.stdin is None or sys.stdin.isatty():
+    if args.source == "zsh" or args.kind not in ACTIVE_KINDS or sys.stdin is None or sys.stdin.isatty():
         return None, None
     try:
         data = json.loads(sys.stdin.read(1 << 20))
@@ -1103,7 +1126,7 @@ def build_event(cfg, args):
     tab = test_env("TRACK_TAB") or os.environ.get("TRACK_TTY") or None
     ev = {"id": os.urandom(6).hex(), "t": None, "source": args.source, "kind": args.kind, "tab": tab,
           "pid": None, "doubt": None, "session": session}
-    if args.kind in WORK_KINDS:
+    if args.kind in ACTIVE_KINDS:
         entry, _, _ = resolve(cfg, cwd or os.getcwd())
         if entry is not None and entry.get("project_id"):  # unmapped or explicit-only roots are not ours to count
             ev["pid"], ev["doubt"] = entry["project_id"], origin_doubt(foreground(), tab)
@@ -1164,7 +1187,8 @@ def print_activity(cfg, state):
 
 # ------------------------------------------------------------------- sync
 # Publishing: closed local intervals become Track entries, never over anything the person did by hand.
-# Policy: automation never modifies or deletes an entry after publishing it (no PUT, no DELETE anywhere). Toggl has
+# Policy: automation never modifies or deletes an entry after publishing it (no DELETE anywhere; the one PUT is the
+# idle stop's explicit end on the running timer `track start` created, see the tick section). Toggl has
 # no idempotency key, so an operation record (state["ops"]) is written before each POST and cleared only when the
 # provider confirms the outcome: after a lost response, a crash or a timeout the entry is looked up by its exact
 # start, stop and project and re-sent only when provably absent.
@@ -1866,9 +1890,12 @@ def print_sync(cfg, state):
 
 # ------------------------------------------------------------------ hooks
 
-def hook_command(source):
-    # Silent (a UserPromptSubmit hook's stdout would reach the model's context) and never a blocking exit code.
-    return HOOK_PREFIX + '%s --kind prompt >/dev/null 2>&1 || true' % source
+def hook_command(source, kind):
+    # Silent: a UserPromptSubmit hook's stdout would reach the model's context, and no hook may block (never a failing
+    # exit code). The one exception is the session-start line, whose stdout is the point; its errors stay silent.
+    if kind == "context":
+        return CONTEXT_PREFIX + "%s 2>/dev/null || true" % source
+    return HOOK_PREFIX + "%s --kind %s >/dev/null 2>&1 || true" % (source, kind)
 
 
 def plan_hooks(path, source):
@@ -1887,11 +1914,13 @@ def plan_hooks(path, source):
     except (OSError, ValueError, RecursionError):
         raise Fail("%s is unreadable or not valid JSON; nothing was changed" % path)
     hooks = data.get("hooks", {}) if isinstance(data, dict) else None
-    groups = hooks.get("UserPromptSubmit", []) if isinstance(hooks, dict) else None
-    if not isinstance(groups, list):
-        raise Fail("%s has an unexpected hooks shape; nothing was changed" % path)
-    present = any(isinstance(h, dict) and str(h.get("command", "")).startswith(HOOK_PREFIX)
-                  for g in groups if isinstance(g, dict) and isinstance(g.get("hooks"), list) for h in g["hooks"])
+    present = {}
+    for event, kind in HOOK_EVENTS[source]:
+        groups = hooks.get(event, []) if isinstance(hooks, dict) else None
+        if not isinstance(groups, list):
+            raise Fail("%s has an unexpected hooks shape; nothing was changed" % path)
+        present[event] = any(isinstance(h, dict) and str(h.get("command", "")).startswith((HOOK_PREFIX, CONTEXT_PREFIX))
+                             for g in groups if isinstance(g, dict) and isinstance(g.get("hooks"), list) for h in g["hooks"])
     return {"path": path, "source": source, "raw": raw, "data": data, "mode": mode, "present": present}
 
 
@@ -1904,12 +1933,14 @@ def read_bytes(path):
 
 
 def write_hooks(plan):
-    """Adds track's UserPromptSubmit entry. The file is re-serialized (two-space JSON): entries and key order are
+    """Adds track's entry to each event it is missing from. The file is re-serialized (two-space JSON): entries and key order are
     kept, bytes and whitespace are not. A private backup comes first; the file is re-read just before the atomic
     replace and the write is abandoned if it changed meanwhile."""
     path, raw, data = plan["path"], plan["raw"], plan["data"]
-    data.setdefault("hooks", {}).setdefault("UserPromptSubmit", []).append(
-        {"hooks": [{"type": "command", "command": hook_command(plan["source"]), "timeout": 5}]})
+    for event, kind in HOOK_EVENTS[plan["source"]]:
+        if not plan["present"][event]:
+            data.setdefault("hooks", {}).setdefault(event, []).append(
+                {"hooks": [{"type": "command", "command": hook_command(plan["source"], kind), "timeout": 5}]})
     directory = os.path.dirname(path)
     os.makedirs(directory, exist_ok=True)
     if raw is not None:
@@ -1942,16 +1973,37 @@ def write_hooks(plan):
 def cmd_setup_hooks(args):
     plans = [plan_hooks(os.path.join(home(), rel), source) for source, rel in HOOK_FILES]  # validate both first
     for plan in plans:
-        if plan["present"]:
-            print("%s: UserPromptSubmit already present" % plan["path"])
-        elif args.apply:
+        kinds = dict(HOOK_EVENTS[plan["source"]])
+        for event, there in plan["present"].items():
+            if there:
+                print("%s: %s already present" % (plan["path"], event))
+            elif not args.apply:
+                print("%s: would add a %s hook (%s)" % (plan["path"], event, hook_command(plan["source"], kinds[event])))
+        if args.apply and not all(plan["present"].values()):
             write_hooks(plan)
-            print("%s: added a UserPromptSubmit hook" % plan["path"])
-        else:
-            print("%s: would add a UserPromptSubmit hook (%s)" % (plan["path"], hook_command(plan["source"])))
+            for event, there in plan["present"].items():
+                if not there:
+                    print("%s: added a %s hook" % (plan["path"], event))
     print("zsh hooks: sourced from ~/.track-hooks.zsh by ~/.zshrc (Stow package zsh)")
     if not args.apply:
         print("preview only; run 'track setup --hooks --apply' to write")
+    return 0
+
+
+def cmd_context(cfg, args):
+    """The session-start line: one sentence on stdout (the client turns it into the session's context) when the timer
+    track started runs in this directory's project, from the state file alone: no provider, no lock. A fault prints
+    nothing."""
+    try:
+        state, (entry, _, _) = load_state(), resolve(cfg, os.getcwd())
+        mine = state.get("cli_timer") or {}
+        if entry is None or "idle_stop" in state or mine.get("project_id") != entry.get("project_id") or not mine.get("start"):
+            return 0
+        since = at(mine["start"]).astimezone(report_tz(cfg)).strftime("%H:%M")
+        print("track: a timer for %s has been running since %s (started by track; it stops itself after %d minutes "
+              "without activity in this project)" % (label(cfg, mine["project_id"]), since, idle_limit(cfg) // 60))
+    except (Fail, KeyError, TypeError, ValueError, AttributeError, OverflowError, OSError):
+        pass
     return 0
 
 
@@ -2004,8 +2056,15 @@ def cmd_start(cfg, args):
     return 0
 
 
+def forget_idle(state):
+    """A person's stop, pause or switch is final: no later activity restarts the timer on its own."""
+    if state.pop("idle_stop", None) is not None:
+        save_state(state)
+
+
 def cmd_stop(cfg, args):
     prov, state = Provider(cfg), load_state()
+    forget_idle(state)
     explicit_end(cfg, state, "stop")
     cur = current_timer(prov, state)
     if not cur:
@@ -2029,6 +2088,7 @@ def cmd_stop(cfg, args):
 
 def cmd_pause(cfg, args):
     prov, state = Provider(cfg), load_state()
+    forget_idle(state)
     explicit_end(cfg, state, "pause")
     cur = current_timer(prov, state)
     if not cur:
@@ -2097,6 +2157,7 @@ def cmd_resume(cfg, args):
 
 def cmd_switch(cfg, args):
     entry, prov, state = target_entry(cfg, args), Provider(cfg), load_state()
+    forget_idle(state)
     cur = current_timer(prov, state)
     if cur:
         if not owned(state, cur):
@@ -2117,6 +2178,118 @@ def cmd_switch(cfg, args):
                            "the pause is recorded, use track resume or track start" % err)
             return 0
     begin(cfg, prov, state, entry)
+    return 0
+
+
+# ------------------------------------------------------------------- tick
+# The LaunchAgent's minute. Idle means no activity in the project root of the timer track started for idle_seconds
+# (default 600). The stop is written with the last activity as its end, through the entry's own update; the record in
+# state["idle_stop"] goes to disk before it, so a lost answer is settled by one read and never answered by a second stop.
+# Only that record lets a later activity in the same project start a new timer: a stop, pause, switch or start by the
+# person removes it. Nothing here touches a timer track did not start, and everything is local until there is work.
+
+def idle_over(cfg, state, t):
+    """True when the owned timer has been idle for the limit; also when nothing local says since when (a read follows)."""
+    mine = state["cli_timer"]
+    refs = [at(x) for x in (mine.get("start"), (state.get("last_active") or {}).get(str(mine["project_id"]))) if x]
+    return not refs or (t - max(refs)).total_seconds() >= idle_limit(cfg)
+
+
+def stop_idle(cfg, prov, state, cur):
+    """Ends the owned timer `cur` at its last activity, never before its start nor after now."""
+    seen = (state.get("last_active") or {}).get(str(cur["project_id"]))
+    end = min(max([parse_time(cur["start"])] + ([at(seen)] if seen else [])), now())
+    body = {k: cur[k] for k in ("workspace_id", "project_id", "description", "tags", "billable") if k in cur}
+    body.update(start=cur["start"], stop=utc(end), duration=int((end - parse_time(cur["start"])).total_seconds()))
+    state["idle_stop"] = {"id": cur["id"], "project_id": cur["project_id"], "stop": utc(end)}
+    save_state(state)  # before the update: after a lost answer the next tick finds it
+    try:
+        send(cfg, prov, "PUT", "/workspaces/%s/time_entries/%s" % (cur["workspace_id"], cur["id"]), body)
+    except Fail as err:
+        if not (isinstance(err, Transient) and not err.absent):  # a definite failure: nothing was stopped
+            state.pop("idle_stop", None)
+            save_state(state)
+        raise
+    settle_stop(cfg, state)
+
+
+def settle_stop(cfg, state):
+    state.pop("cli_timer", None)
+    state["idle_stop"]["settled"] = True
+    save_state(state)
+    notify("track: timer stopped for inactivity; it ends at %s, the last activity (%s)"
+           % (local_time(cfg, state["idle_stop"]["stop"]), label(cfg, state["idle_stop"]["project_id"])))
+
+
+def restart_idle(cfg, prov, state, cur):
+    stop = state["idle_stop"]
+    entry = next((e for e in cfg["projects"] if e.get("project_id") == stop["project_id"]), None)
+    if cur and owned(state, cur):  # an earlier restart whose answer was lost: it landed
+        state.pop("idle_stop")
+        save_state(state)
+    elif cur or entry is None:  # someone else's timer owns the time now, or the project left the map
+        state.pop("idle_stop")
+        if cur and foreign_timer(state, cur):
+            block_manual(state, foreign_why(cfg, cur))
+        save_state(state)
+        return
+    else:
+        try:
+            begin(cfg, prov, state, entry, at(stop["resume"]))
+        except Fail as err:
+            # A start that may have landed (its record is in "pending") keeps this record: the next tick adopts it.
+            # A permanent refusal is not retried every minute.
+            if "pending" not in state and not isinstance(err, (Transient, Quota, Rejected, Keychain)):
+                state.pop("idle_stop", None)
+                save_state(state)
+            raise
+    notify("track: timer restarted at %s for the activity in %s" % (local_time(cfg, stop["resume"]), label(cfg, stop["project_id"])))
+
+
+def cmd_tick(cfg, args):
+    state = load_state()
+    run_events(cfg, state, final=(now(), None))  # spooled signals first: their activity counts
+    mine, stop = state.get("cli_timer"), state.get("idle_stop") or {}
+    unsettled = bool(stop) and not stop.get("settled")
+    idle = bool(mine) and not unsettled and idle_over(cfg, state, now())
+    restart = bool(stop.get("settled") and stop.get("resume"))
+    if manual_block(state) or not (unsettled or idle or restart):
+        return 0
+    if not writing(cfg):  # preview only: no read, no request
+        if idle:
+            seen = (state.get("last_active") or {}).get(str(mine["project_id"])) or mine.get("start")
+            print("observation: the timer would stop at %s, its last activity" % (local_time(cfg, seen) if seen else "?"))
+            state["idle_preview"] = {"at": utc(now())}
+            save_state(state)
+        return 0
+    hold = access_hold(cfg, state, True)
+    if hold:
+        print("tick: %s" % hold)  # the stop stays pending, still ending at the last activity
+        return 0
+    prov = Provider(cfg)
+    cur = current_timer(prov, state)
+    if cur and foreign_timer(state, cur):  # a timer track did not start: never stopped, never restarted
+        block_manual(state, foreign_why(cfg, cur))
+        state.pop("idle_stop", None)
+        save_state(state)
+        return 0
+    running = bool(cur) and owned(state, cur)
+    if unsettled and not running:  # the update landed although its answer was lost
+        settle_stop(cfg, state)
+    elif unsettled:  # it did not land: forget it and judge again
+        state.pop("idle_stop")
+        save_state(state)
+    if state.get("cli_timer") and not running:  # ended elsewhere: the person's own stop never restarts
+        state.pop("cli_timer")
+        save_state(state)
+    elif state.get("cli_timer"):
+        state["cli_timer"].setdefault("start", cur["start"])
+        if idle_over(cfg, state, now()):
+            stop_idle(cfg, prov, state, cur)
+            cur = None
+    stop = state.get("idle_stop") or {}
+    if stop.get("settled") and stop.get("resume"):
+        restart_idle(cfg, prov, state, cur)
     return 0
 
 
@@ -2668,6 +2841,10 @@ def main(argv):
     ap2 = sub.add_parser("auto", help="turn the automatic publishing that follows a transition on or off")
     ap2.add_argument("mode", choices=["enable", "disable"])
     ap2.set_defaults(fn=cmd_auto)
+    cp = sub.add_parser("context", help="session-start hook: one line when the timer track started runs here")
+    cp.add_argument("--source", choices=SIGNAL_SOURCES)
+    cp.set_defaults(fn=cmd_context)
+    sub.add_parser("tick", help="the LaunchAgent's minute: stop an idle timer, restart it on activity").set_defaults(fn=cmd_tick)
     sub.add_parser("indicator", help="one local line for the prompt: reads the state file only").set_defaults(fn=cmd_indicator)
     gp = sub.add_parser("signal", help="hook entry point: records one activity signal locally")
     gp.add_argument("--source", required=True, choices=SIGNAL_SOURCES)
@@ -2722,12 +2899,18 @@ def main(argv):
                 note_lost()  # corrupt state or map, a removed directory: counted, shown by track status
                 print("track: signal not recorded (%s)" % err, file=sys.stderr)
                 return 1
-        if args.cmd == "indicator":
+        if args.cmd in ("indicator", "context"):
             try:
-                return cmd_indicator(load_config(), args)
+                return args.fn(load_config(), args)
             except Fail:
                 return 0  # no map: nothing to show, nothing to say in a prompt
         cfg = load_config()
+        if args.cmd == "tick":
+            try:
+                with state_lock(timeout=knob(cfg, "tick_lock_wait_seconds", 10, 0, 600)):
+                    return cmd_tick(cfg, args)
+            except Busy:
+                return 0  # the next minute tries again
         if args.cmd in MUTATING:
             with contextlib.ExitStack() as locks:
                 if args.cmd == "add" and writing(cfg):  # sync.lock first, as sync takes it, so a sync's stale read cannot publish the same span again

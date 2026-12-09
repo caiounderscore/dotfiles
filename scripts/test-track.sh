@@ -179,7 +179,9 @@ class H(BaseHTTPRequestHandler):
         if u.path.startswith("/__"): return self.control(u.path, q, body)
         with open(LOG, "a") as fh:
             fh.write(json.dumps(dict(method=method, path=self.path, body=body, ts=time.time())) + "\n")
-        if method in ("PUT", "DELETE"):  # never truncated: the suite asserts automation never sends these
+        # Never truncated: the suite asserts automation never sends a DELETE, nor a PUT other than the idle stop's
+        # explicit-end update of the timer's own entry (ticket 11).
+        if method == "DELETE" or (method == "PUT" and not urlparse(self.path).path.startswith(f"/api/v9/workspaces/{WID}/time_entries/")):
             with open(LOG + ".putdel", "a") as fh: fh.write(method + " " + self.path + "\n")
         f = st["fail"]
         if f and f["skip"] > 0 and (not f["methods"] or method in f["methods"]):
@@ -220,6 +222,13 @@ class H(BaseHTTPRequestHandler):
             for e in entries:
                 if e["id"] == eid:
                     e["stop"] = now(); e["duration"] = secs(e["stop"], e["start"]); return self.reply(200, e)
+        if method == "PUT" and p.startswith(f"/workspaces/{WID}/time_entries/"):  # an update with an explicit end
+            eid = int(p.split("/")[-1])
+            for e in entries:
+                if e["id"] == eid:
+                    e.update(body)
+                    if st["drop"]: st["drop"] = False; return  # recorded, but the response is lost
+                    return self.reply(200, e)
         self.reply(404, "no")
     def do_GET(self): self.handle_any("GET")
     def do_POST(self): self.handle_any("POST")
@@ -565,6 +574,8 @@ test_setup_hooks_previews_then_merges_idempotently() {
   assert_eq 0 "$RC" "preview exit"
   assert_in "$OUT" "would add" "the preview says what it would add"
   assert_in "$OUT" "UserPromptSubmit" "the preview names the event"
+  assert_in "$OUT" "PostToolUse" "the preview names the agent-work event"
+  assert_in "$OUT" "SessionStart" "the preview names the session-start event"
   assert_eq "$before_cl" "$(shasum <"$cl")" "preview leaves settings.json alone"
   assert_eq "$before_cx" "$(shasum <"$cx")" "preview leaves hooks.json alone"
   assert_eq "$requests" "$(request_count)" "setup --hooks never calls the provider"
@@ -572,10 +583,17 @@ test_setup_hooks_previews_then_merges_idempotently() {
   TRACK_NOW_T="2026-12-03T10:00:00-03:00" run_in "$TEST_HOME" setup --hooks --apply
   assert_eq 0 "$RC" "apply exit"
   assert_eq '["model","hooks","theme"]' "$(jq -c 'keys_unsorted' "$cl")" "key order is kept"
-  assert_eq '["Stop","UserPromptSubmit"]' "$(jq -c '.hooks | keys_unsorted' "$cl")" "event order is kept"
+  assert_eq '["Stop","UserPromptSubmit","PostToolUse","SessionStart"]' "$(jq -c '.hooks | keys_unsorted' "$cl")" "event order is kept, new events follow"
   assert_eq '"keep-mine"' "$(jq -c '.hooks.UserPromptSubmit[0].hooks[0].command' "$cl")" "existing hook entries stay first"
   assert_eq '"keep-stop"' "$(jq -c '.hooks.Stop[0].hooks[0].command' "$cl")" "unrelated events are untouched"
   assert_eq '"keep-start"' "$(jq -c '.hooks.SessionStart[0].hooks[0].command' "$cx")" "codex entries are kept"
+  assert_eq '"\"$HOME/.local/bin/track\" signal --source claude --kind agent >/dev/null 2>&1 || true"' "$(jq -c '.hooks.PostToolUse[0].hooks[0].command' "$cl")" "tool use records activity, silently"
+  assert_eq '"\"$HOME/.local/bin/track\" signal --source claude --kind agent >/dev/null 2>&1 || true"' "$(jq -c '.hooks.Stop[1].hooks[0].command' "$cl")" "the end of a turn too, after the person's own Stop hook"
+  assert_eq '"keep-stop"' "$(jq -c '.hooks.Stop[0].hooks[0].command' "$cl")" "the person's Stop hook stays first"
+  assert_eq '"\"$HOME/.local/bin/track\" context --source claude 2>/dev/null || true"' "$(jq -c '.hooks.SessionStart[0].hooks[0].command' "$cl")" "the session start prints its one line and never fails"
+  assert_eq '"\"$HOME/.local/bin/track\" context --source codex 2>/dev/null || true"' "$(jq -c '.hooks.SessionStart[1].hooks[0].command' "$cx")" "codex gets the session-start line after its own hook"
+  assert_eq 'null' "$(jq -c '.hooks.PostToolUse // null' "$cx")" "codex gets no event its hooks file does not show"
+  assert_eq 'null' "$(jq -c '.hooks.Stop // null' "$cx")" "codex gets no Stop hook"
   entry='"$HOME/.local/bin/track" signal --source claude --kind prompt >/dev/null 2>&1 || true'
   assert_eq "$(jq -nc --arg c "$entry" '$c')" "$(jq -c '.hooks.UserPromptSubmit[1].hooks[0].command' "$cl")" "claude command is silent and never fails the prompt"
   assert_eq '"command"' "$(jq -c '.hooks.UserPromptSubmit[1].hooks[0].type' "$cl")" "type"
@@ -1849,6 +1867,300 @@ test_ticket23_a_discarded_overlap_is_not_a_local_estimate_in_the_allowance() {
   assert_not_in "$OUT" "Estimativa local" "the discarded time is not estimated"
 }
 
+# ---------------------------------------------------------------- ticket 11: idle stop and restart
+
+# start_at TIME [DIR]: `track start` at a synthetic instant. tick_at TIME: the LaunchAgent's `track tick`, which runs
+# from "/" in real life, so any directory will do. agent_at TIME: a PostToolUse/Stop hook signal from SIG_DIR.
+start_at() { TRACK_NOW_T="$(tstamp "$1")" run_in "${2:-$P/pradera}" start; }
+tick_at() { TRACK_NOW_T="$(tstamp "$1")" run_in "$TEST_HOME" tick; }
+agent_at() { sig "$1" claude agent /dev/ttys053; }
+quiet() { : >"$REQUEST_LOG"; : >"$NOTIFY_LOG"; }
+
+test_ticket11_an_idle_timer_stops_at_its_last_activity_and_the_next_tick_is_silent() {
+  reset_sim
+  sync_config true
+  start_at 09:00:00
+  assert_eq 0 "$RC" "start"
+  agent_at 09:10:00
+  agent_at 09:20:00
+  quiet
+  tick_at 09:29:00
+  assert_eq 0 "$RC" "tick before the limit"
+  assert_eq 0 "$(request_count)" "nine idle minutes cost no request"
+  tick_at 09:31:00
+  assert_eq 0 "$RC" "tick after the limit"
+  assert_eq 1 "$(mutations)" "one mutation"
+  assert_eq 1 "$(count_req PUT)" "an explicit-end update, not the now-stamped stop"
+  assert_eq '[[22,"2026-12-03T12:00:00Z","2026-12-03T12:20:00Z",1200]]' "$(track_entries)" "the stop is the last activity, 09:20"
+  assert_in "$NOTIFY_LOG" "09:20:00" "the local notice carries the time"
+  assert_eq null "$(state_q '.cli_timer // null')" "the timer is no longer ours"
+  : >"$REQUEST_LOG"
+  tick_at 09:32:00
+  assert_eq 0 "$RC" "second tick"
+  assert_eq 0 "$(request_count)" "a second tick makes no request"
+  assert_eq 1 "$(wc -l <"$NOTIFY_LOG" | tr -d ' ')" "one notice only"
+}
+
+test_ticket11_only_activity_in_the_timers_root_keeps_it_alive() {
+  reset_sim
+  sync_config true
+  start_at 09:00:00
+  agent_at 09:05:00
+  SIG_DIR="$P/birchco" agent_at 09:10:00   # another mapped root
+  SIG_DIR="$TEST_HOME" agent_at 09:12:00   # outside every root
+  quiet
+  tick_at 09:20:00
+  assert_eq '[[22,"2026-12-03T12:00:00Z","2026-12-03T12:05:00Z",300]]' "$(track_entries)" "the stop is 09:05, the last signal in the root"
+  assert_eq 1 "$(mutations)" "one mutation"
+}
+
+test_ticket11_an_agent_signal_never_opens_an_interval() {
+  reset_sim
+  sync_config true
+  agent_at 09:00:00
+  agent_at 09:05:00
+  assert_eq 0 "$RC" "the signal is accepted"
+  no_interval || fail "an agent signal opened a block"
+  assert_eq null "$(state_q '.activity.candidates // null')" "and it is not even a candidate"
+}
+
+test_ticket11_activity_after_an_idle_stop_restarts_the_timer_once_and_says_so() {
+  reset_sim
+  sync_config true
+  start_at 09:00:00
+  agent_at 09:10:00
+  agent_at 09:20:00
+  tick_at 09:31:00
+  quiet
+  sig 10:00:00 claude prompt /dev/ttys053
+  assert_eq 0 "$(request_count)" "the hook itself never reaches the provider"
+  tick_at 10:00:30
+  assert_eq 0 "$RC" "tick"
+  assert_eq '[[22,"2026-12-03T12:00:00Z","2026-12-03T12:20:00Z",1200],[22,"2026-12-03T13:00:00Z",null,-1]]' "$(track_entries)" \
+    "a new timer in the same project, started at the activity"
+  assert_in "$NOTIFY_LOG" "10:00:00" "the restart is announced with its time"
+  sig 10:01:00 claude prompt /dev/ttys053
+  tick_at 10:01:30
+  assert_eq 1 "$(count_req POST)" "a second signal creates no other timer"
+  assert_eq 1 "$(wc -l <"$NOTIFY_LOG" | tr -d ' ')" "one notice"
+}
+
+test_ticket11_a_restart_whose_answer_was_lost_is_adopted_not_repeated() {
+  reset_sim
+  sync_config true
+  start_at 09:00:00
+  agent_at 09:10:00
+  tick_at 09:25:00
+  sig 10:00:00 claude prompt /dev/ttys053
+  quiet
+  sim __drop
+  tick_at 10:00:30
+  assert_eq 1 "$RC" "the answer to the start was lost"
+  tick_at 10:01:30
+  assert_eq 0 "$RC" "the next tick adopts the entry it can see"
+  tick_at 10:02:30
+  assert_eq 1 "$(count_req POST)" "one start in all"
+  assert_eq null "$(state_q '.idle_stop // null')" "the restart is over for good"
+  assert_eq 1 "$(wc -l <"$NOTIFY_LOG" | tr -d ' ')" "announced once"
+}
+
+test_ticket11_a_manual_end_is_never_undone_by_activity() {
+  local how
+  for how in stop pause switch; do
+    reset_sim
+    sync_config true
+    start_at 09:00:00
+    agent_at 09:10:00
+    tick_at 09:25:00   # idle stop first, so only the person's command can have ended what follows
+    case "$how" in
+      stop) TRACK_NOW_T="$(tstamp 09:26:00)" run_in "$P/pradera" stop ;;
+      pause) TRACK_NOW_T="$(tstamp 09:26:00)" run_in "$P/pradera" pause ;;
+      switch) TRACK_NOW_T="$(tstamp 09:26:00)" run_in "$P/pradera" switch --project "Platform Engineering" ;;
+    esac
+    assert_eq null "$(state_q '.idle_stop // null')" "$how forgets the idle stop"
+    quiet
+    sig 10:00:00 claude prompt /dev/ttys053
+    tick_at 10:00:30
+    assert_eq 0 "$(count_req POST)" "$how: activity starts nothing (a switch's own timer may idle out)"
+  done
+  # A timer the person stops while it runs is no idle stop either.
+  reset_sim
+  sync_config true
+  start_at 09:00:00
+  TRACK_NOW_T="$(tstamp 09:05:00)" run_in "$P/pradera" stop
+  quiet
+  sig 10:00:00 claude prompt /dev/ttys053
+  tick_at 10:00:30
+  assert_eq 0 "$(request_count)" "after track stop, activity and ticks cost nothing"
+}
+
+test_ticket11_a_timer_track_did_not_start_is_never_stopped_or_restarted() {
+  reset_sim
+  sync_config true
+  sim __manual '{"project_id":22,"start":"2026-12-03T12:00:00Z"}'
+  agent_at 09:10:00
+  quiet
+  tick_at 12:00:00
+  assert_eq 0 "$(request_count)" "a phone timer is not ours: nothing to do, no request"
+  reset_sim
+  sync_config true
+  start_at 09:00:00
+  agent_at 09:10:00
+  tick_at 09:25:00
+  sim __manual '{"project_id":22,"start":"2026-12-03T13:00:00Z"}'  # the phone starts one after our stop
+  quiet
+  sig 10:05:00 claude prompt /dev/ttys053
+  tick_at 10:06:00
+  assert_eq 0 "$(mutations)" "the foreign timer is neither stopped nor does ours restart"
+  assert_eq '"manual"' "$(state_q .external.kind)" "ticket 10's block applies"
+  tick_at 12:00:00
+  assert_eq 0 "$(mutations)" "still untouched"
+}
+
+test_ticket11_observation_and_a_quota_wait_cost_no_request_and_the_stop_waits_for_the_reset() {
+  reset_sim
+  sync_config true
+  start_at 09:00:00
+  agent_at 09:20:00
+  sync_config false   # the person turned writing off with the timer running
+  quiet
+  tick_at 09:31:00
+  assert_eq 0 "$RC" "observation tick"
+  assert_eq 0 "$(request_count)" "writing off: the preview costs no request"
+  assert_in "$OUT" "observation: the timer would stop at 09:20:00" "the preview says when"
+  assert_eq 'null' "$(sim_entries | jq -c '.[0].stop')" "the timer still runs"
+  sync_config true
+  sim "__fail?code=402&reset=3600"
+  status_at 09:25:00   # the 402 records a wait until 10:25
+  sim "__fail?code=off"
+  quiet
+  tick_at 09:31:00
+  assert_eq 0 "$(request_count)" "inside the quota wait there is no request"
+  tick_at 10:24:00
+  assert_eq 0 "$(request_count)" "still inside it"
+  tick_at 10:26:00
+  assert_eq 1 "$(count_req PUT)" "the first tick after the reset stops it"
+  assert_eq '[[22,"2026-12-03T12:00:00Z","2026-12-03T12:20:00Z",1200]]' "$(track_entries)" "still ending at the last activity, 09:20"
+}
+
+test_ticket11_a_lost_answer_to_the_stop_is_settled_by_a_read_never_by_a_second_stop() {
+  reset_sim
+  sync_config true
+  start_at 09:00:00
+  agent_at 09:20:00
+  quiet
+  sim __drop
+  tick_at 09:31:00
+  assert_eq 1 "$RC" "the answer was lost"
+  assert_eq 1 "$(count_req PUT)" "one update was sent"
+  assert_eq '[[22,"2026-12-03T12:00:00Z","2026-12-03T12:20:00Z",1200]]' "$(track_entries)" "and it landed"
+  tick_at 09:32:00
+  assert_eq 0 "$RC" "the next tick settles it"
+  assert_eq 1 "$(count_req PUT)" "no second update"
+  assert_eq 0 "$(count_req POST)" "and no restart without activity"
+  assert_eq true "$(state_q '.idle_stop.settled')" "recorded as settled"
+  tick_at 09:33:00
+  assert_eq 1 "$(count_req PUT)" "still one"
+  assert_eq 0 "$(count_req POST)" "still no restart"
+}
+
+# racing LABEL_A LABEL_B: runs the first command in the background (its provider read is delayed, so it holds the state
+# lock) and the second 0.5 s later; each keeps its own output files.
+test_ticket11_a_tick_racing_a_stop_a_signal_or_a_sync_never_stops_twice_or_restarts_after_a_manual_stop() {
+  local o="$TEST_ROOT_REAL/race" bg
+  reset_sim
+  sync_config true
+  start_at 09:00:00
+  agent_at 09:20:00
+  sim "__delay?s=1.5"
+  (OUT="$o.1" ERR="$o.1e"; tick_at 09:31:00) &
+  bg=$!
+  sleep 0.5
+  (OUT="$o.2" ERR="$o.2e"; TRACK_NOW_T="$(tstamp 09:31:10)" run_in "$P/pradera" stop)
+  wait "$bg"
+  sim "__delay?s=0"
+  assert_eq 1 "$(count_req PUT)" "the tick stopped it once"
+  assert_eq 0 "$(count_req PATCH)" "the later stop found nothing to stop"
+  quiet
+  sig 10:00:00 claude prompt /dev/ttys053
+  tick_at 10:00:30
+  assert_eq 0 "$(count_req POST)" "no restart after the person's stop"
+
+  reset_sim
+  sync_config true
+  start_at 09:00:00
+  agent_at 09:20:00
+  sim "__delay?s=1.5"
+  (OUT="$o.1" ERR="$o.1e"; TRACK_NOW_T="$(tstamp 09:31:00)" run_in "$P/pradera" stop) &
+  bg=$!
+  sleep 0.5
+  (OUT="$o.2" ERR="$o.2e"; tick_at 09:31:10)
+  wait "$bg"
+  sim "__delay?s=0"
+  assert_eq 1 "$(count_req PATCH)" "the person's stop went first"
+  assert_eq 0 "$(count_req PUT)" "so the tick has nothing to stop"
+  quiet
+  sig 10:00:00 claude prompt /dev/ttys053
+  tick_at 10:00:30
+  assert_eq 0 "$(count_req POST)" "and nothing restarts"
+
+  reset_sim
+  sync_config true
+  start_at 09:00:00
+  agent_at 09:20:00
+  sim "__delay?s=1.5"
+  (OUT="$o.1" ERR="$o.1e"; tick_at 09:31:00) &
+  bg=$!
+  sleep 0.5
+  (OUT="$o.2" ERR="$o.2e"; sig 09:31:10 claude prompt /dev/ttys053; sync_at 09:31:11)
+  wait "$bg"
+  sim "__delay?s=0"
+  tick_at 09:32:00
+  assert_eq 1 "$(count_req PUT)" "one stop, however the signal and the sync interleave"
+  assert_eq 2 "$(count_req POST)" "the start and one restart, for the activity the tick could not see"
+  assert_eq '[[22,"2026-12-03T12:00:00Z","2026-12-03T12:20:00Z",1200],[22,"2026-12-03T12:31:10Z",null,-1]]' "$(track_entries)" "the new timer starts at that activity"
+}
+
+test_ticket11_session_start_names_the_running_timer_of_its_root_without_the_network() {
+  reset_sim
+  sync_config true
+  start_at 09:00:00
+  agent_at 09:10:00
+  quiet
+  TRACK_NOW_T="$(tstamp 09:15:00)" run_in "$P/pradera/nested" context --source claude
+  assert_eq 0 "$RC" "context"
+  assert_in "$OUT" "Pradera / Data Consulting" "the project"
+  assert_in "$OUT" "09:00" "and the start"
+  assert_eq 1 "$(wc -l <"$OUT" | tr -d ' ')" "one line"
+  assert_eq 0 "$(request_count)" "no request"
+  TRACK_NOW_T="$(tstamp 09:15:00)" run_in "$P/birchco" context --source claude
+  assert_eq "" "$(<"$OUT")" "another root: nothing"
+  TRACK_NOW_T="$(tstamp 09:15:00)" run_in "$TEST_HOME" context --source codex
+  assert_eq "" "$(<"$OUT")" "outside every root: nothing"
+  tick_at 09:25:00
+  TRACK_NOW_T="$(tstamp 09:26:00)" run_in "$P/pradera" context --source claude
+  assert_eq "" "$(<"$OUT")" "after the idle stop: nothing"
+  assert_eq 0 "$RC" "never fails"
+  printf '{broken' >"$STATE_FILE"
+  TRACK_NOW_T="$(tstamp 09:27:00)" run_in "$P/pradera" context --source claude
+  assert_eq 0 "$RC" "a corrupt state is silent too"
+  assert_eq "" "$(<"$OUT")$(<"$ERR")" "and prints nothing"
+}
+
+test_ticket11_the_launch_agent_runs_track_tick_every_minute_and_holds_no_secret() {
+  local plist="$SOURCE_REPO/track/Library/LaunchAgents/dev.dotfiles.track-tick.plist"
+  [[ -f "$plist" ]] || fail "the LaunchAgent is not in the track package"
+  python3 -I - "$plist" <<'PY' || fail "the LaunchAgent differs from the contract"
+import plistlib, sys
+d = plistlib.load(open(sys.argv[1], "rb"))
+assert d["Label"] == "dev.dotfiles.track-tick", d["Label"]
+assert d["StartInterval"] == 60
+assert d["ProgramArguments"][-1].endswith('track" tick'), d["ProgramArguments"]
+assert "token" not in open(sys.argv[1]).read().lower()
+assert d["StandardOutPath"] == d["StandardErrorPath"] == "/dev/null"
+PY
+}
+
 test_no_automatic_put_or_delete_in_the_whole_suite() {
   [[ ! -s "$REQUEST_LOG.putdel" ]] || fail "automation sent a PUT or DELETE: $(<"$REQUEST_LOG.putdel")"
 }
@@ -1933,6 +2245,18 @@ run_test "ticket 23 adopt never undoes a concurrent discard" test_ticket23_adopt
 run_test "ticket 23 a moved manual entry holds only the time it still crosses" test_ticket23_a_moved_manual_entry_holds_only_the_time_it_still_crosses
 run_test "ticket 23 extending the manual entry holds only the current intersection" test_ticket23_extending_the_manual_entry_holds_only_the_current_intersection
 run_test "ticket 23 a discarded overlap is not a local estimate in the allowance" test_ticket23_a_discarded_overlap_is_not_a_local_estimate_in_the_allowance
+run_test "ticket 11 an idle timer stops at its last activity and the next tick is silent" test_ticket11_an_idle_timer_stops_at_its_last_activity_and_the_next_tick_is_silent
+run_test "ticket 11 only activity in the timer's root keeps it alive" test_ticket11_only_activity_in_the_timers_root_keeps_it_alive
+run_test "ticket 11 an agent signal never opens an interval" test_ticket11_an_agent_signal_never_opens_an_interval
+run_test "ticket 11 activity after an idle stop restarts the timer once and says so" test_ticket11_activity_after_an_idle_stop_restarts_the_timer_once_and_says_so
+run_test "ticket 11 a restart whose answer was lost is adopted, not repeated" test_ticket11_a_restart_whose_answer_was_lost_is_adopted_not_repeated
+run_test "ticket 11 a manual stop, pause or switch is never undone by activity" test_ticket11_a_manual_end_is_never_undone_by_activity
+run_test "ticket 11 a timer track did not start is never stopped or restarted" test_ticket11_a_timer_track_did_not_start_is_never_stopped_or_restarted
+run_test "ticket 11 observation and a quota wait cost no request; the stop waits for the reset" test_ticket11_observation_and_a_quota_wait_cost_no_request_and_the_stop_waits_for_the_reset
+run_test "ticket 11 a lost answer to the stop is settled by a read, never by a second stop" test_ticket11_a_lost_answer_to_the_stop_is_settled_by_a_read_never_by_a_second_stop
+run_test "ticket 11 a tick racing a stop, a signal or a sync never stops twice nor restarts after a manual stop" test_ticket11_a_tick_racing_a_stop_a_signal_or_a_sync_never_stops_twice_or_restarts_after_a_manual_stop
+run_test "ticket 11 session start names the running timer of its root without the network" test_ticket11_session_start_names_the_running_timer_of_its_root_without_the_network
+run_test "ticket 11 the LaunchAgent runs track tick every minute and holds no secret" test_ticket11_the_launch_agent_runs_track_tick_every_minute_and_holds_no_secret
 run_test "no automatic PUT or DELETE anywhere in the suite" test_no_automatic_put_or_delete_in_the_whole_suite
 
 printf '1..%s\n' "$TEST_NUMBER"
