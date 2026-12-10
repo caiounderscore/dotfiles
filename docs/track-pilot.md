@@ -186,6 +186,10 @@ and the person confirms it; nothing is sent before that.
   sent again; it never holds the idle stop or restart. A rejected credential is an error, not a failed block.
   `--confirm` needs `--id N` when more than one block has a proposal, and refuses a `--text` it cannot apply.
   `track describe --skip [--id N]` dismisses a block: nobody asks for it again.
+- `track confirm` walks the waiting blocks in a terminal, oldest first, the running timer last: Enter
+  confirms the proposal, a typed line replaces it, `e` opens it in `$VISUAL`/`$EDITOR` to edit, `s` skips the block,
+  `q` stops. No `--id` is needed. It refuses to run without a terminal, so an agent's shell cannot confirm through it,
+  and it takes the state lock per answer, never while waiting for one.
 - The text is checked by the command itself, not by a prompt: at most 120 characters, one line, and refused when it
   looks like an AWS access key, an ARN, a 12-digit account number, an e-mail address, a URL with credentials, a
   `token=`/`password=`/`chave:` assignment, a known token shape or any 32-character unbroken string. The refusal names

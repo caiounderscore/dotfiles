@@ -2440,7 +2440,7 @@ test_ticket24_a_description_confirmed_while_running_rides_the_stop() {
   describe_at 09:30:00 --propose "Revisão da política de admissão"
   assert_eq 0 "$RC" "propose"
   assert_in "$OUT" "Revisão da política de admissão" "the proposal is printed"
-  assert_in "$OUT" "describe --confirm" "with the command that confirms it"
+  assert_in "$OUT" "track confirm" "with the command that confirms it"
   assert_eq 0 "$(request_count)" "a proposal costs no request"
   describe_at 09:31:00 --confirm
   assert_eq 0 "$RC" "confirm"
@@ -2800,6 +2800,24 @@ test_ticket24_confirm_asks_for_an_id_when_two_proposals_wait_and_never_ignores_t
   assert_eq 1 "$RC" "nor a text beside a proposal"
 }
 
+test_ticket24_track_confirm_asks_block_by_block_oldest_first() {
+  reset_sim
+  sync_config false
+  write_state '{"blocks":[{"id":1,"project_id":22,"start":"2026-12-03T12:00:00Z","stop":"2026-12-03T12:10:00Z","text":"um","confirmed":false},{"id":2,"project_id":22,"start":"2026-12-03T13:00:00Z","stop":"2026-12-03T13:10:00Z","text":"dois","confirmed":false},{"id":3,"project_id":22,"start":"2026-12-03T14:00:00Z","stop":"2026-12-03T14:10:00Z","confirmed":false},{"id":4,"project_id":22,"start":"2026-12-03T15:00:00Z","stop":"2026-12-03T15:10:00Z","confirmed":false}]}'
+  TRACK_NOW_T="$(tstamp 09:40:00)" run_in "$P/pradera" confirm </dev/null
+  assert_eq 1 "$RC" "no terminal: an agent's shell cannot confirm"
+  assert_eq '[]' "$(state_q '[.blocks[] | select(.confirmed) | .id]')" "and nothing was confirmed"
+  printf '#!/bin/sh\nprintf "tres editado\\n" >"$1"\n' >"$STUBS/fake-editor"
+  chmod +x "$STUBS/fake-editor"
+  TRACK_TEST_TTY=1 EDITOR="$STUBS/fake-editor" TRACK_NOW_T="$(tstamp 09:41:00)" run_in "$P/pradera" confirm < <(printf '\npassword=hunter22\ndois editado\ne\ns\n')
+  assert_eq 0 "$RC" "track confirm"
+  assert_in "$OUT" "proposal: um" "the proposal is shown"
+  assert_eq '[[1,"um"],[2,"dois editado"],[3,"tres editado"]]' "$(state_q '[.blocks[] | select(.confirmed) | [.id, .text]]')" \
+    "Enter confirms, typed text replaces after a refused one, e edits in the editor"
+  assert_eq '[4]' "$(state_q '[.blocks[] | select(.skipped) | .id]')" "s skips"
+  assert_eq 0 "$(mutations)" "observation: nothing sent"
+}
+
 test_ticket24_pause_and_switch_carry_a_confirmed_description() {
   reset_sim
   sync_config true
@@ -2969,6 +2987,7 @@ run_test "ticket 24 confirming never stops a timer whose stop did not land" test
 run_test "ticket 24 the hook asks once per block and skip dismisses it" test_ticket24_the_hook_asks_once_per_block_and_skip_dismisses_it
 run_test "ticket 24 the cut of old blocks never drops a confirmed description still owed" test_ticket24_the_cut_of_old_blocks_never_drops_a_confirmed_description_still_owed
 run_test "ticket 24 confirm asks for an id when two proposals wait and never ignores text" test_ticket24_confirm_asks_for_an_id_when_two_proposals_wait_and_never_ignores_text
+run_test "ticket 24 track confirm asks block by block oldest first" test_ticket24_track_confirm_asks_block_by_block_oldest_first
 run_test "ticket 24 pause and switch carry a confirmed description" test_ticket24_pause_and_switch_carry_a_confirmed_description
 run_test "ticket 24 a stop whose answer was lost is settled by a read never by a second update" test_ticket24_a_stop_whose_answer_was_lost_is_settled_by_a_read_never_by_a_second_update
 run_test "no automatic PUT or DELETE anywhere in the suite" test_no_automatic_put_or_delete_in_the_whole_suite

@@ -40,7 +40,7 @@ Activity (local preview, nothing is published):
 
 Descriptions:
 
-- At the end of each block (a `stop`, `pause` or `switch` you ran, or one the idle clock made), propose a description of the work in one line with `track describe --propose "<text>"`, show it to the user and wait. Only the user runs `track describe --confirm` (or tells you to, after seeing the text); never confirm in their place, and never edit a confirmed text.
+- At the end of each block (a `stop`, `pause` or `switch` you ran, or one the idle clock made), propose a description of the work in one line with `track describe --propose "<text>"`, show it to the user and wait. Only the user runs `track confirm` or `track describe --confirm` (or tells you to, after seeing the text); never confirm in their place, and never edit a confirmed text.
 - Describe the work, not the secrets: no tokens, keys, account numbers, ARNs, e-mails, URLs with credentials, or names of people or systems the user would not show a client. The command refuses those patterns, but do not rely on it.
 - A session line or `track status` that says a block ended without a description is the cue to propose one. A block without a confirmed description keeps the map's description; that is acceptable.
 

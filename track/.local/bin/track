@@ -19,6 +19,7 @@ import http.client
 import json
 import os
 import re
+import shlex
 import stat
 import struct
 import subprocess
@@ -2067,7 +2068,7 @@ def cmd_context(cfg, args):
         for b in pend:
             print("track: the block %s ended without a description. Propose one with: track describe --propose \"<text>\" "
                   "(one line, up to %d characters, no secrets, e-mails, keys or account numbers), show it to the person and "
-                  "let them run track describe --confirm; never confirm it yourself" % (block_label(cfg, b), DESCRIBE_MAX))
+                  "let them run track confirm; never confirm it yourself" % (block_label(cfg, b), DESCRIBE_MAX))
         if args.pending and pend:  # the prompt hook asks once per block
             with state_lock(timeout=1):
                 fresh = load_state()
@@ -2708,8 +2709,7 @@ def cmd_describe(cfg, args):
         keep_block(state, block)
         save_state(state)  # local only, in observation too
         print("proposal for %s: %s" % (block_label(cfg, block), clean(block["text"])))
-        print("nothing was sent. The person confirms with: track describe --confirm%s [--text \"<edited text>\"]"
-              % (" --id %s" % block["id"] if len(cands) > 1 else ""))
+        print("nothing was sent. The person reviews it with: track confirm")
         return 0
     proposed = [b for b in cands if b.get("text")]
     if args.id is None and (len(proposed) > 1 or (not proposed and args.text is not None and len(cands) > 1)):
@@ -2737,6 +2737,70 @@ def cmd_describe(cfg, args):
         print("description confirmed locally; %s; it is sent with the next permitted update" % hold)
         return 0
     flush_describe(cfg, Provider(cfg), state, block)
+    return 0
+
+
+def edit_text(text):
+    """The person's editor, prefilled with the proposal; the first non-empty line is the answer."""
+    fd, path = tempfile.mkstemp(prefix="track-describe-", suffix=".txt")  # 0600
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write((text or "") + "\n")
+        editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or "vi"
+        if subprocess.call(shlex.split(editor) + [path]) != 0:
+            return None
+        with open(path) as f:
+            return next((line.strip() for line in f if line.strip()), "")
+    finally:
+        os.unlink(path)
+
+
+def describe_interactive(cfg, args):
+    """Walks the blocks waiting for a description, oldest first: Enter confirms the proposal, typed text replaces it, e edits
+    it in $EDITOR, s skips the block for good, q stops. Only a terminal is asked, so an agent's shell cannot confirm."""
+    if not (sys.stdin.isatty() or test_env("TRACK_TEST_TTY")):
+        raise Fail("track confirm asks in a terminal")
+    with state_lock():
+        state = load_state()
+        cands = describe_candidates(state)
+    ended = [b for b in cands if b["id"] != running_id(state)]
+    blocks = list(reversed(ended)) + [b for b in cands if b["id"] == running_id(state)]
+    if args.id is not None:
+        blocks = [b for b in blocks if b["id"] == args.id]
+    if not blocks:
+        print("no block of track's own is waiting for a description")
+        return 0
+    for b in blocks:
+        print("\n%s" % block_label(cfg, b))
+        print("  proposal: %s" % clean(b["text"]) if b.get("text") else "  no proposal yet")
+        while True:
+            try:
+                answer = input("  [Enter] confirm | type a new text | e edit | s skip | q quit: " if b.get("text") else
+                               "  type the description | e edit | s skip | Enter or q leave for later: ").strip()
+            except EOFError:
+                print()
+                return 0
+            if answer == "q" or (answer == "" and not b.get("text")):
+                if answer == "q":
+                    return 0
+                break
+            act = argparse.Namespace(confirm=True, skip=False, propose=None, id=b["id"], text=None)
+            if answer == "s":
+                act.confirm, act.skip = False, True
+            elif answer == "e":
+                act.text = edit_text(b.get("text"))
+                if not act.text:
+                    print("  nothing changed")
+                    continue
+            elif answer:
+                act.text = answer
+            try:
+                with state_lock():
+                    cmd_describe(cfg, act)
+                break
+            except Fail as err:
+                note_access(cfg, err)
+                print("  track: %s" % err)
     return 0
 
 
@@ -3309,6 +3373,9 @@ def main(argv):
     dp.add_argument("--text", help="with --confirm: the person's edited text")
     dp.add_argument("--id", type=int, help="the block, when more than one waits")
     dp.set_defaults(fn=cmd_describe)
+    fp = sub.add_parser("confirm", help="the person's review of the blocks waiting for a description, one by one (a terminal only)")
+    fp.add_argument("--id", type=int, help="only this block")
+    fp.set_defaults(fn=describe_interactive)
     sub.add_parser("tick", help="the LaunchAgent's minute: stop an idle timer, restart it on activity").set_defaults(fn=cmd_tick)
     sub.add_parser("indicator", help="one local line for the prompt: reads the state file only").set_defaults(fn=cmd_indicator)
     gp = sub.add_parser("signal", help="hook entry point: records one activity signal locally")
@@ -3372,6 +3439,8 @@ def main(argv):
         cfg = load_config()
         if args.cmd == "tick":
             return run_tick(cfg, args)
+        if args.cmd == "confirm":
+            return describe_interactive(cfg, args)  # waits on the person: takes the lock per answer, never across the prompt
         if args.cmd in MUTATING:
             with contextlib.ExitStack() as locks:
                 if args.cmd == "add" and writing(cfg):  # sync.lock first, as sync takes it, so a sync's stale read cannot publish the same span again
