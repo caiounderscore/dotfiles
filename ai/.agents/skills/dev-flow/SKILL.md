@@ -1,6 +1,6 @@
 ---
 name: dev-flow
-description: "My end-to-end development flow from initiative to merged PR, built on Matt Pocock's skills and ponytail and split across two harnesses: Codex plans (wayfinder, grilling, to-spec, to-tickets, triage) and Claude Code builds and reviews with persona subagents. Use when starting or continuing feature work, choosing the next skill, handing tickets from Codex to Claude Code, or choosing personas and models for subagents."
+description: "Plan, implement, review, and deliver features across Codex and Claude Code. Use for specs and tickets, choosing agents, reviewing a feature or a colleague's branch, independent correctness or simplification reviews, and handing selected findings to Claude Code."
 ---
 
 # Dev flow
@@ -24,8 +24,8 @@ mean execution, all tickets resolved mean review, an open PR means delivery, and
 |---|---|---|
 | planning | goal; repositories in scope; level (initiative, epic, or single session); constraints or deadline | workspace goal and repositories; level from the goal's size |
 | execution | spec path; integration branch; target branch | the one `.scratch/<feature>/spec.md`; `feat/<feature>`; the default branch |
-| review | spec path; integration branch; target branch | same as execution |
-| peer review | branch; target branch; spec location; extra focus (optional) | current branch; `dev` when it exists; a spec link or path in the PR or ticket |
+| review | spec, repositories, integration and target branches, requested focus | execution inputs per repository, or a named review round for follow-up |
+| peer review | repositories, branch, target, spec, requested focus | PR or user scope, current branch, PR base or `dev` when it exists, linked spec |
 | delivery | integration branch; target branch; ticket or issue link (optional) | current branch; target from review |
 | close-out | merged PR link or merge commit | the remote target branch containing the integration branch |
 
@@ -38,7 +38,7 @@ mean execution, all tickets resolved mean review, an open PR means delivery, and
 | Task | `.scratch/<feature>/issues/NN-<slug>.md` | Codex | `/to-tickets`, then `orca-tickets` |
 | Incoming bug or request | a ticket moved to `ready-for-agent` | Codex | `/triage` |
 | Execution | one integration branch, one merge per ticket | Claude Code | `/implement-spec`, or `/implement` for one ticket |
-| Review | Spec, Standards, and Quality reports, then a cross-review | Claude Code, then Codex | `/code-review`, `/ponytail-review`, `codex review` |
+| Review | Spec, Standards and Quality, then independent review | Claude Code, then Codex | `/code-review`, `/ponytail-review`, `$dev-flow review` |
 | Delivery | a Bitbucket PR | Claude Code | `/pr` for the body |
 | Upkeep | fixes to checks, standards, and steering files | either | `/retro`, `/ponytail-debt`, `/ponytail-audit` |
 
@@ -87,7 +87,7 @@ mean execution, all tickets resolved mean review, an open PR means delivery, and
 | Merger into the integration branch | `implementer` | Sonnet |
 | Spec and Standards axes of `/code-review` | `validator`, one per axis | Sonnet |
 | Quality axis, the `/ponytail-review` checklist | `validator` | Sonnet |
-| Refute each finding before it is fixed | `verifier`, one per finding | Haiku |
+| Try to refute each selected finding | `verifier`, one per finding | Haiku for local facts, Sonnet for multi-step behavior, concurrency, authorization, recovery or cross-component contracts |
 | Fix lean and smell findings | `simplifier` | Sonnet |
 | Fix bug findings | the ticket's persona | Sonnet |
 | Extra review on `Risk: high` | `security-reviewer` and `reliability-reviewer` | Opus and Sonnet |
@@ -110,34 +110,24 @@ mean execution, all tickets resolved mean review, an open PR means delivery, and
 
 ## Review and delivery
 
-- After the Claude review passes, Codex cross-reviews from the integration branch:
-  `codex review --base <branch the feature targets> "Review against .scratch/<feature>/spec.md"`. Claude Code fixes
-  what survives a `verifier` pass.
+Read [references/review.md](references/review.md) for review, peer review, applying findings or final verification.
+Keep planning and implementation independent of the review procedure until those steps.
+
+- On my own delivery, Claude Code runs Spec, Standards and Quality first. Once those pass, Codex independently
+  reviews the integration branch. For a colleague's branch, go directly to read-only peer review.
+- Both `review` and `peer review` cover correctness. Add independent simplification by default for ticketed epics
+  or changes spanning repositories, except documentation-only or generated-only diffs.
+  An explicit full review (`review completo`) requests both analyses even for one repository.
+  `correctness review` and `simplification review` each select just that analysis, regardless of size.
+- Only correctness determines the technical verdict. I select the findings to address on my own delivery.
+  Claude Code verifies and applies that selection. Codex checks the resulting changes before delivery.
 - The local tracker closes work with `Status: resolved`, so `/implement-spec` opens no PR. Push the integration
   branch, write the body with `/pr`, and open the PR in Bitbucket. Do not install `gh` for this.
 - At delivery, append a `## Flow metrics` section to the spec: dates of the first grilling and the PR, Codex and
   Claude sessions used, questions or fixes about already-decided items, and review findings raised versus those that
-  survived the `verifier`.
+  survived the `verifier`. For dedicated simplification reviews include the counts and gains defined in the review reference.
 - After the merge, close out in a fresh session: confirm every workspace commit is on the remote source branch and
   every ticket is `Status: resolved`, write the flow metrics, run `/retro`, then report whether the workspace can go
   to `task-workspace-archive` without archiving it, since archiving moves `.scratch/` out of the worktree.
 - In `/retro`, also run `/ponytail-debt` and turn shortcuts with no upgrade trigger into `needs-triage` tickets.
 - My gates: scope after grilling, seams in `/to-spec`, the breakdown in `/to-tickets`, review findings, and the merge.
-
-## Reviewing another developer's branch
-
-The phase is `peer review`; Intake gathers the branch, its target branch, and where the spec lives.
-
-- Diff from the merge-base with the fetched target branch. Read a spec in a private Bitbucket repository from a local
-  checkout with `git -C <checkout> fetch origin main` and `git show origin/main:<path>`, never by fetching the URL. If
-  the spec changed after the branch started, say what changed and review against the version the developer had.
-- Review in this order: correctness against the spec (each state and transition, idempotency, redelivery, crash
-  windows, finalizers and cleanup, event order, status); reuse, naming the existing helper, pattern, or reconciler and
-  how much code it would remove; then what can be cut, including work beyond the spec.
-- Apply the `Risk: high` rule to the branch as a whole. Run the review as one workflow when the diff spans several
-  packages or I ask for one; otherwise `/code-review` and `/ponytail-review` are enough.
-- Stay read-only in every repository: no edits, commits, or pushes.
-- Report in Portuguese: a verdict (approve, approve with notes, or request changes), spec coverage per requirement
-  (done, partial, missing, or beyond the spec), confirmed findings ranked by severity with file:line, failure
-  scenario, and suggestion, and the same findings as comments ready to paste into the Bitbucket PR, in a colleague's
-  tone.

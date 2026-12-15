@@ -147,10 +147,13 @@ auth, history, installed skills, and project state.
   their own config: markdown in the primary checkout's self-ignored `.scratch/`, mirrored in Orca
   as one orchestration Run per spec with a Task per ticket and its blocking edges. Jira through
   Orca is used only on request.
-- `dev-flow` maps Matt Pocock's flow onto two harnesses: Codex owns wayfinding, specs, tickets, and
-  triage; Claude Code implements with Opus orchestrating Sonnet implementers, reviews with Sonnet
-  validators and Haiku verifiers, and escalates to Fable only on repeated failure or high-risk diffs.
-  Tickets name their persona and risk; ponytail adds the Quality review axis and the shortcut ledger.
+- `dev-flow` adapts Matt Pocock's workflow for Codex and Claude Code. Codex owns wayfinding, specs, tickets
+  and triage. In Claude Code, Opus coordinates Sonnet implementers and validators. Haiku checks local facts
+  and Sonnet verifies complex findings. Tickets name their persona and risk. Ponytail adds the Quality
+  review axis and shortcut ledger.
+  Use `$dev-flow review completo` or `$dev-flow peer review completo` to run independent correctness and
+  simplification reviews together. See the [review procedure](ai/.agents/skills/dev-flow/references/review.md)
+  for defaults, single-focus runs and handing selected findings to Claude Code.
 - `k8s-controller` and `bitbucket-pipelines` are short checklists that the
   persona subagents preload or call where no vetted third-party skill exists.
 - `session-report` gives evidence-grounded prompt/context feedback and includes usage only
