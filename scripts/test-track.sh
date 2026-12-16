@@ -1019,12 +1019,19 @@ mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("track_cli
 loader.exec_module(mod)
 cwd, env = mod.spawn_params()
 out = {"cwd": cwd, "keys": sorted(env), "stubs": "/stubs" in env["PATH"], "base": mod.base_url()}
+def from_map(value):
+    try:
+        return mod.base_url({"api_base": value})
+    except mod.Fail:
+        return "refused"
+out["map"] = [from_map(v) for v in ("https://track.example.com/api/v9/", "http://127.0.0.1:8080/api/v9",
+                                    "http://track.example.com/api/v9", "https://u:p@track.example.com/api/v9", 5)]
 os.environ["TRACK_TEST"] = "1"
 cwd2, env2 = mod.spawn_params()
 out.update(test_keys=sorted(env2), test_base=mod.base_url())
 print(json.dumps(out, sort_keys=True))
 PY
-  assert_eq '{"base": "https://api.track.toggl.com/api/v9", "cwd": "/", "keys": ["HOME", "PATH"], "stubs": false, "test_base": "http://127.0.0.1:9/api/v9", "test_keys": ["FAKE_X", "HOME", "PATH", "TRACK_API_BASE", "TRACK_NOW", "TRACK_TEST"]}' \
+  assert_eq '{"base": "https://api.track.toggl.com/api/v9", "cwd": "/", "keys": ["HOME", "PATH"], "map": ["https://track.example.com/api/v9", "http://127.0.0.1:8080/api/v9", "refused", "refused", "refused"], "stubs": false, "test_base": "http://127.0.0.1:9/api/v9", "test_keys": ["FAKE_X", "HOME", "PATH", "TRACK_API_BASE", "TRACK_NOW", "TRACK_TEST"]}' \
     "$(python3 -B -I "$TEST_ROOT_REAL/spawn.py" "$TRACK_SOURCE")" "a minimal environment and a neutral directory; the override is test-only"
   # Behaviour: outside test mode a loopback override reaches nobody (a dead proxy stands in for the real host).
   reset_sim

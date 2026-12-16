@@ -39,6 +39,9 @@ The observation steps below still apply; with writing on, step 10 expects only t
 2. Private map `~/.config/track/config.json`, copied from `docs/track.config.example.json`, with the real client and
    project IDs, the three roots (Pradera, BirchCo, Oakteam/Summerfield) and **without** `"writing": true`. Confirm:
    `jq '.writing' ~/.config/track/config.json` prints `false` or `null`.
+   To use a Toggl-compatible server (OpenTickly, formerly OpenToggl) instead of Toggl, add
+   `"api_base": "https://<your-instance>/api/v9"` to the map: `https` only (plain `http` only on loopback), with that
+   server's own token in the Keychain and its own workspace, client and project IDs. Without the key, Toggl is used.
 3. `track setup` (preview of links by ID), then `track setup --hooks` (preview) and only after reading it
    `track setup --hooks --apply` (makes private `*.track-backup-<time>` copies of `~/.claude/settings.json` and
    `~/.codex/hooks.json`). Link the packages the way `bootstrap.sh` does (from the repository root, so `--dir` is

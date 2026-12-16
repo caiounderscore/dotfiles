@@ -353,13 +353,24 @@ def target_entry(cfg, args):
 
 # --------------------------------------------------------------- provider
 
-def base_url():
+def base_url(cfg=None):
     base = test_env("TRACK_API_BASE")  # a redirected provider exists only under the loopback simulator
-    if not base:
+    if base:
+        u = urllib.parse.urlparse(base)
+        if u.scheme not in ("http", "https") or u.hostname not in LOOPBACK or u.username or u.password:
+            raise Fail("TRACK_API_BASE is refused: only a loopback host is allowed")
+        return base.rstrip("/")
+    base = (cfg or {}).get("api_base")  # a Toggl-compatible server (OpenTickly, formerly OpenToggl), from the map only
+    if base is None:
         return DEFAULT_BASE
-    u = urllib.parse.urlparse(base)
-    if u.scheme not in ("http", "https") or u.hostname not in LOOPBACK or u.username or u.password:
-        raise Fail("TRACK_API_BASE is refused: only a loopback host is allowed")
+    try:
+        u = urllib.parse.urlparse(base)
+        ok = u.scheme == "https" or (u.scheme == "http" and u.hostname in LOOPBACK)  # the credential never travels in clear
+        ok = ok and u.hostname and not (u.username or u.password or u.query or u.fragment)
+    except (TypeError, ValueError, AttributeError):
+        ok = False
+    if not ok:
+        raise Fail("api_base in the map is refused: an https URL (http only on loopback) without credentials is required")
     return base.rstrip("/")
 
 
@@ -391,7 +402,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 class Provider:
     def __init__(self, cfg):
-        self.base = base_url()
+        self.base = base_url(cfg)
         self.cfg = cfg
         self._auth = None
         self.catalog, self.verdicts = None, {}  # live projects and the per-project verdicts, once per process
