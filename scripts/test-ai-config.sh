@@ -3,8 +3,10 @@
 # touching the real HOME. Every scenario runs in a disposable fixture tree.
 set -Eeuo pipefail
 
-readonly SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
-readonly SOURCE_REPO="$(cd -- "$SCRIPT_DIR/.." && pwd -P)"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+readonly SCRIPT_DIR
+SOURCE_REPO="$(cd -- "$SCRIPT_DIR/.." && pwd -P)"
+readonly SOURCE_REPO
 readonly SETUP_SCRIPT="$SOURCE_REPO/scripts/setup-ai.sh"
 readonly HOOK_SCRIPT="$SOURCE_REPO/ai/.agents/skills/language-warmup/scripts/session-start-context.sh"
 
@@ -120,7 +122,7 @@ test_empty_home_idempotency() {
   local home_dir="$TEST_ROOT/homes/empty"
   local physical_home
   local backup_count=0
-  local agent
+  local agent skill
 
   mkdir -p -- "$home_dir"
   run_setup_apply "$home_dir" "$TEST_ROOT/empty-first.log"
@@ -136,7 +138,7 @@ test_empty_home_idempotency() {
   # A folded agents link would let /agents write runtime definitions into Git.
   [[ -d "$physical_home/.claude/agents" && ! -L "$physical_home/.claude/agents" ]] || \
     fail "Claude agents directory was folded or not created"
-  for agent in implementer validator verifier; do
+  for agent in implementer fullstack-typescript validator verifier; do
     [[ "$physical_home/.claude/agents/$agent.md" \
       -ef "$FIXTURE_REPO_PHYSICAL/claude/.claude/agents/$agent.md" ]] || \
       fail "Claude $agent agent was not linked"
@@ -171,10 +173,14 @@ test_empty_home_idempotency() {
     -ef "$FIXTURE_REPO_PHYSICAL/ai/.agents/skills/tuicr-review/SKILL.md" ]] || \
     fail "shared tuicr-review skill did not resolve to its canonical source"
   # Codex skips a skill whose SKILL.md is a symlink, so repository skills link as directories.
-  [[ -L "$physical_home/.agents/skills/dev-flow" && ! -L "$physical_home/.agents/skills/dev-flow/SKILL.md" ]] || \
-    fail "repository skill dev-flow was not linked as a directory"
-  [[ "$physical_home/.agents/skills/dev-flow" -ef "$FIXTURE_REPO_PHYSICAL/ai/.agents/skills/dev-flow" ]] || \
-    fail "dev-flow directory link did not resolve to its canonical source"
+  for skill in dev-flow cloudflare-workers; do
+    [[ -L "$physical_home/.agents/skills/$skill" && ! -L "$physical_home/.agents/skills/$skill/SKILL.md" ]] || \
+      fail "repository skill $skill was not linked as a directory"
+    [[ "$physical_home/.agents/skills/$skill" -ef "$FIXTURE_REPO_PHYSICAL/ai/.agents/skills/$skill" ]] || \
+      fail "$skill directory link did not resolve to its canonical source"
+    [[ "$physical_home/.claude/skills/$skill/SKILL.md" -ef "$FIXTURE_REPO_PHYSICAL/ai/.agents/skills/$skill/SKILL.md" ]] || \
+      fail "Claude and Codex did not resolve the same $skill skill"
+  done
   [[ -d "$physical_home/.agents/skills" && ! -L "$physical_home/.agents/skills" ]] || \
     fail "shared skills root was folded"
   [[ -L "$physical_home/.codex/skills/tuicr-review" ]] || \
@@ -513,7 +519,8 @@ test_unexpected_package_source_preflight() {
 TEST_NUMBER=0
 CURRENT_TEST=setup
 prepare_fixture_repo
-readonly FIXTURE_REPO_PHYSICAL="$(cd -- "$FIXTURE_REPO" && pwd -P)"
+FIXTURE_REPO_PHYSICAL="$(cd -- "$FIXTURE_REPO" && pwd -P)"
+readonly FIXTURE_REPO_PHYSICAL
 
 run_test() {
   local description="$1"

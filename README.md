@@ -46,9 +46,8 @@ format. Those settings remain under their vendor packages or unmanaged runtime d
 | Per-machine warm-up opt-in | `~/.agents/state/language/warmup-enabled` (untracked) |
 | Migration backups | `~/.agents/state/backups/ai-migration-<timestamp>/` (untracked) |
 
-The repository intentionally vendors only personal portable skills: `reload`,
-`session-report`, `language-warmup`, `english-teacher`, `german-teacher`, `tuicr-review`,
-`orca-tickets`, `dev-flow`, `k8s-controller`, and `bitbucket-pipelines`. The 1,500+ installed third-party skills remain outside Git.
+The [shared skills directory](ai/.agents/skills/) contains personal portable skills.
+Installed third-party skills stay outside Git.
 
 `~/.agents/.skill-lock.json` is also left unmanaged. The current file has safe provenance and
 content hashes for 20 skills, but no pinned revisions and no coverage for most installed
@@ -62,7 +61,7 @@ skills, so it is useful for partial integrity checks—not full restoration.
 | Personal skills | Reads `~/.agents/skills` directly | `~/.claude/skills` points to `~/.agents/skills` | OpenClaude-managed skills stay separate | Reads `~/.agents/skills` directly |
 | Session warm-up | Machine-local `~/.codex/hooks.json`, seeded from the tracked baseline; marker-gated; review hook trust | User hook in `~/.claude/settings.json`; marker-gated | No tracked startup hook; rely on `CLAUDE.md` plus local user settings | No startup shell hook; invoke `language-warmup` manually |
 | Model/UI/permissions | Existing `~/.codex/config.toml`, unmanaged | Machine-local `~/.claude/settings.json`, seeded once from the tracked baseline because Claude rewrites it at runtime; project-local overrides stay per repository | `~/.openclaude/settings.json`, unmanaged | `~/.config/opencode/opencode.json` or `opencode.jsonc`, unmanaged |
-| Agent roles | Tracked `~/.codex/agents/` defines the read-only `platform_lens`, `security_lens`, and `reliability_lens` planning reviewers | Opus main session orchestrates; `CLAUDE_CODE_SUBAGENT_MODEL=sonnet` for untyped subagents and workflow agents; tracked `~/.claude/agents/` defines `implementer`, `validator`, the `backend-go`, `platform-engineer`, `devops`, and `simplifier` personas, `reliability-reviewer` (Sonnet), `security-reviewer` (Opus), and `verifier` (Haiku) | Not configured | Not configured |
+| Agent roles | Tracked `~/.codex/agents/` defines the read-only `platform_lens`, `security_lens`, and `reliability_lens` planning reviewers | Opus orchestrates the [Claude agents](claude/.claude/agents/). Untyped subagents and workflow agents default to Sonnet. [dev-flow](ai/.agents/skills/dev-flow/SKILL.md) maps tickets to agents and reviewers. | Not configured | Not configured |
 | Session health | Not configured | `~/.claude/hooks/session-health.sh` drives the status line (model, directory, context tokens with the share of the auto-compact window, compactions with the automatic count; yellow `⚠` past the 150k smart zone with a manual `/compact` suggestion, or after 2 compactions of any kind; red `⛔` from 85% of `autoCompactWindow` or 2 automatic compactions) and a `SessionStart` compact hook that, after an automatic or second compaction, warns you and tells the agent to keep working and re-read earlier decisions from the spec, ticket, or handoff file | Not configured | Not configured |
 | Kubernetes MCP | Tracked safety profile + global registration helper; cluster paths stay local | Configure separately for Claude if needed | Configure separately in local OpenClaude settings if needed | Configure separately in `opencode.json` or `opencode.jsonc` if needed |
 | Managed skills | `~/.codex/skills/.system`, never touched | Client/plugin-managed locations remain separate | `openclaude skills` inventory remains client-managed | No client-managed skill root to preserve |
@@ -154,6 +153,10 @@ auth, history, installed skills, and project state.
   Use `$dev-flow review completo` or `$dev-flow peer review completo` to run independent correctness and
   simplification reviews together. See the [review procedure](ai/.agents/skills/dev-flow/references/review.md)
   for defaults, single-focus runs and handing selected findings to Claude Code.
+- For TypeScript application work on Workers, React, or both, Codex assigns
+  `Persona: fullstack-typescript`. The [Claude Code agent](claude/.claude/agents/fullstack-typescript.md)
+  preloads `tdd` and loads `cloudflare-workers` for runtime work or `frontend-design` for UI design.
+  Invoke the shared skill directly with `$cloudflare-workers` in Codex or `/cloudflare-workers` in Claude Code.
 - `k8s-controller` and `bitbucket-pipelines` are short checklists that the
   persona subagents preload or call where no vetted third-party skill exists.
 - `session-report` gives evidence-grounded prompt/context feedback and includes usage only
