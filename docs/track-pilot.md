@@ -141,6 +141,23 @@ root, and restarts on the next activity there. Rules, all local until there is s
   cooldown, not one per minute. The agent's output goes to `/dev/null`, so `track status` shows `tick: last run HH:MM`,
   the last error, and a WARNING when a timer runs and the last run is over 5 minutes old (the clock is not loaded).
 - `track auto disable` does not stop the tick: it governs publishing of closed intervals, not this timer.
+- A prompt opens a timer: with no timer of track's own, a `UserPromptSubmit` signal inside a mapped root asks the next
+  tick for one in the resolved project, started at the prompt's instant. It no longer needs an earlier idle stop, so the
+  prompt after `track stop` or `track switch` opens a timer again; `track pause` holds until `track resume`. Only a
+  prompt asks: `PostToolUse` and `Stop` keep a timer alive and never open one. The tick reads the running timer first,
+  so nothing opens over a timer track did not start, an on-site visit or a manual block (the ignored prompt is told
+  once), and a prompt in another root never switches the running timer. `"auto_start": false` in the map turns it off;
+  observation mode asks for nothing. A start more than `idle_seconds` late is dropped with a notice.
+  Known limit: a timer of track's own that was ended in Toggl is only noticed at the idle limit, so prompts open nothing
+  until then.
+- Minimum length: an idle stop ends the entry at the last activity, but never under `min_seconds` (default 900) after
+  its start. The value is held to `idle_seconds` (`track status` says so), which keeps the padded end before the tick
+  that writes it and before any later block. `track stop`, `pause` and `switch` end at their own instant, unpadded, and
+  a timer ended in Toggl or cut by a phone timer is left as it is. `"min_seconds": 0` turns it off.
+- Log: every decision of the tick other than "nothing to do" is one line in `~/.agents/state/track/tick.log` (idle stop,
+  start or restart, a dropped one and why, a failed request and its type, a foreign timer, a prompt ignored under a
+  block). The file is private (0600), holds no token and no request body, and is cut to its newer half past 64 KiB.
+  Read it with `tail ~/.agents/state/track/tick.log`.
 
 ### Install
 

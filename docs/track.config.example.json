@@ -4,6 +4,8 @@
   "description": "Consultoria de infraestrutura",
   "timezone": "America/Sao_Paulo",
   "idle_seconds": 600,
+  "min_seconds": 600,
+  "auto_start": true,
   "sync_attempts": 3,
   "sync_spacing_seconds": 5,
   "sync_cooldown_seconds": 300,

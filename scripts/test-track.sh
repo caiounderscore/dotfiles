@@ -303,7 +303,7 @@ mutations() { jq -s '[.[] | select(.method != "GET")] | length' "$REQUEST_LOG"; 
 sim_entries() { curl -fsS "$SIM_URL/__entries"; }
 count_req() { jq -s --arg m "$1" '[.[] | select(.method == $m)] | length' "$REQUEST_LOG"; }
 write_state() { mkdir -p -- "$(dirname -- "$STATE_FILE")"; chmod 700 "$(dirname -- "$STATE_FILE")"; printf '%s\n' "$1" >"$STATE_FILE"; }
-reset_sim() { sim __reset; : >"$REQUEST_LOG"; rm -f "$STATE_FILE" "$REQUEST_LOG.person" "$(dirname -- "$STATE_FILE")/tick"; }
+reset_sim() { sim __reset; : >"$REQUEST_LOG"; rm -f "$STATE_FILE" "$REQUEST_LOG.person" "$(dirname -- "$STATE_FILE")/tick" "$(dirname -- "$STATE_FILE")/tick.log"; }
 
 # ---------------------------------------------------------------- fixtures
 
@@ -780,7 +780,7 @@ PY
 # sync_config WRITING: the map, with the retry limit fixed at three attempts spaced 0.4 s apart.
 sync_config() {
   write_config "$1"
-  jq '.sync_attempts = 3 | .sync_spacing_seconds = 0.4 | .sync_cooldown_seconds = 300' "$CONFIG_FILE" >"$CONFIG_FILE.new" \
+  jq '.sync_attempts = 3 | .sync_spacing_seconds = 0.4 | .sync_cooldown_seconds = 300 | .min_seconds = 0' "$CONFIG_FILE" >"$CONFIG_FILE.new" \
     && mv "$CONFIG_FILE.new" "$CONFIG_FILE"
 }
 # closed_state PID START END...: a state whose local activity holds closed intervals (UTC), as signals would leave it.
@@ -1991,9 +1991,9 @@ test_ticket11_a_manual_end_is_never_undone_by_activity() {
     esac
     assert_eq null "$(state_q '.idle_stop // null')" "$how forgets the idle stop"
     quiet
-    sig 10:00:00 claude prompt /dev/ttys053
+    agent_at 10:00:00
     tick_at 10:00:30
-    assert_eq 0 "$(count_req POST)" "$how: activity starts nothing (a switch's own timer may idle out)"
+    assert_eq 0 "$(count_req POST)" "$how: an agent's activity starts nothing (a switch's own timer may idle out)"
   done
   # A timer the person stops while it runs is no idle stop either.
   reset_sim
@@ -2001,9 +2001,9 @@ test_ticket11_a_manual_end_is_never_undone_by_activity() {
   start_at 09:00:00
   TRACK_NOW_T="$(tstamp 09:05:00)" run_in "$P/pradera" stop
   quiet
-  sig 10:00:00 claude prompt /dev/ttys053
+  agent_at 10:00:00
   tick_at 10:00:30
-  assert_eq 0 "$(request_count)" "after track stop, activity and ticks cost nothing"
+  assert_eq 0 "$(request_count)" "after track stop, an agent's activity and ticks cost nothing"
 }
 
 test_ticket11_a_timer_track_did_not_start_is_never_stopped_or_restarted() {
@@ -2351,7 +2351,7 @@ test_ticket11_a_tick_racing_a_stop_a_signal_or_a_sync_never_stops_twice_or_resta
   assert_eq 1 "$(count_req PUT)" "the tick stopped it once"
   assert_eq 0 "$(count_req PATCH)" "the later stop found nothing to stop"
   quiet
-  sig 10:00:00 claude prompt /dev/ttys053
+  agent_at 10:00:00
   tick_at 10:00:30
   assert_eq 0 "$(count_req POST)" "no restart after the person's stop"
 
@@ -2370,7 +2370,7 @@ test_ticket11_a_tick_racing_a_stop_a_signal_or_a_sync_never_stops_twice_or_resta
   assert_eq 1 "$(count_req PATCH)" "the person's stop went first"
   assert_eq 0 "$(count_req PUT)" "so the tick has nothing to stop"
   quiet
-  sig 10:00:00 claude prompt /dev/ttys053
+  agent_at 10:00:00
   tick_at 10:00:30
   assert_eq 0 "$(count_req POST)" "and nothing restarts"
 
@@ -2871,6 +2871,137 @@ test_no_automatic_put_or_delete_in_the_whole_suite() {
   [[ ! -s "$REQUEST_LOG.putdel" ]] || fail "automation sent a PUT or DELETE: $(<"$REQUEST_LOG.putdel")"
 }
 
+# ---------------------------------------------------------------- a prompt opens a timer, the minimum length, tick.log
+
+TICK_LOG="$(dirname -- "$STATE_FILE")/tick.log"
+readonly TICK_LOG
+prompt_at() { sig "$1" claude prompt /dev/ttys053; }
+starts() { sim_entries | jq -c '[.[] | select(.created_with == "dotfiles-track") | .start]'; }
+
+test_a_prompt_with_no_timer_opens_one_at_its_own_instant_and_an_agent_signal_never_does() {
+  reset_sim
+  sync_config true
+  quiet
+  agent_at 12:20:00
+  tick_at 12:20:30
+  assert_eq 0 "$(request_count)" "an agent working alone asks for nothing"
+  prompt_at 12:26:00
+  assert_eq 0 "$(request_count)" "the hook itself never reaches the provider"
+  prompt_at 12:26:20
+  tick_at 12:27:00
+  assert_eq 0 "$RC" "tick"
+  assert_eq '[[22,"2026-12-03T15:26:00Z",null,-1]]' "$(track_entries)" "one timer, started at the first prompt, not at the tick"
+  assert_in "$NOTIFY_LOG" "started at 12:26:00" "and announced"
+  assert_in "$TICK_LOG" "timer started at 12:26:00" "the decision is in the log"
+  TRACK_NOW_T="$(tstamp 12:40:00)" run_in "$P/pradera" stop
+  assert_eq 0 "$RC" "stop"
+  sim __edit '{"id":1,"stop":"2026-12-03T15:40:00Z","duration":840}'  # the simulator stamps a stop with its own clock
+  agent_at 12:41:00
+  tick_at 12:41:30
+  assert_eq 1 "$(count_req POST)" "the agent finishing after the stop reopens nothing"
+  prompt_at 12:50:00
+  tick_at 12:50:30
+  assert_eq '["2026-12-03T15:26:00Z","2026-12-03T15:50:00Z"]' "$(starts)" "the next prompt after track stop opens a timer again"
+  TRACK_NOW_T="$(tstamp 13:00:00)" run_in "$P/pradera" pause
+  sim __edit '{"id":2,"stop":"2026-12-03T16:00:00Z","duration":600}'
+  : >"$NOTIFY_LOG"
+  prompt_at 13:05:00
+  tick_at 13:05:30
+  prompt_at 13:06:00
+  tick_at 13:06:30
+  assert_eq 2 "$(count_req POST)" "a pause holds until track resume"
+  assert_eq 1 "$(grep -c 'track resume' "$NOTIFY_LOG")" "and the ignored prompt is told once"
+  assert_in "$TICK_LOG" "opened no timer: track pause" "with its reason in the log"
+}
+
+test_a_prompt_never_opens_over_another_timer_in_observation_or_when_switched_off() {
+  reset_sim
+  sync_config true
+  start_at 09:00:00
+  quiet
+  SIG_DIR="$P/birchco" prompt_at 09:05:00
+  tick_at 09:05:30
+  assert_eq 0 "$(request_count)" "a prompt in another root does not switch the running timer"
+  assert_eq null "$(state_q '.idle_stop // null')" "and asks for nothing"
+
+  reset_sim
+  sync_config true
+  sim __manual '{"project_id":22,"start":"2026-12-03T12:00:00Z"}'
+  quiet
+  prompt_at 09:10:00
+  tick_at 09:10:30
+  assert_eq 0 "$(mutations)" "a phone timer owns the time: nothing is opened over it"
+  assert_eq '"manual"' "$(state_q .external.kind)" "and the block applies"
+  assert_in "$TICK_LOG" "track did not start it" "the foreign timer is in the log"
+  : >"$REQUEST_LOG"
+  prompt_at 09:12:00
+  tick_at 09:12:30
+  assert_eq 0 "$(request_count)" "under the block a prompt costs no request"
+
+  reset_sim
+  sync_config true
+  jq '.auto_start = false' "$CONFIG_FILE" >"$CONFIG_FILE.new" && mv "$CONFIG_FILE.new" "$CONFIG_FILE"
+  prompt_at 09:00:00
+  tick_at 09:00:30
+  assert_eq 0 "$(request_count)" "auto_start false: a prompt opens nothing"
+
+  reset_sim
+  sync_config false
+  prompt_at 09:00:00
+  tick_at 09:00:30
+  assert_eq 0 "$(request_count)" "observation: no request"
+  assert_eq null "$(state_q '.idle_stop // null')" "and no request kept for later"
+  sync_config true
+}
+
+test_an_idle_stop_never_leaves_an_entry_shorter_than_the_minimum() {
+  reset_sim
+  sync_config true
+  jq '.idle_seconds = 1200 | del(.min_seconds)' "$CONFIG_FILE" >"$CONFIG_FILE.new" && mv "$CONFIG_FILE.new" "$CONFIG_FILE"
+  prompt_at 12:26:00
+  agent_at 12:26:30
+  tick_at 12:27:00
+  quiet
+  tick_at 12:47:30
+  assert_eq 0 "$RC" "tick"
+  assert_eq '[[22,"2026-12-03T15:26:00Z","2026-12-03T15:41:00Z",900]]' "$(track_entries)" "30 seconds of activity become 15 minutes"
+  assert_in "$NOTIFY_LOG" "12:41:00, the minimum length" "and the notice says why"
+  prompt_at 14:00:00
+  tick_at 14:00:30
+  agent_at 14:20:00
+  tick_at 14:41:00
+  assert_eq '[22,"2026-12-03T17:00:00Z","2026-12-03T17:20:00Z",1200]' "$(track_entries | jq -c '.[1]')" "a longer block still ends at its last activity"
+
+  reset_sim
+  sync_config true
+  jq '.min_seconds = 3600' "$CONFIG_FILE" >"$CONFIG_FILE.new" && mv "$CONFIG_FILE.new" "$CONFIG_FILE"
+  start_at 09:00:00
+  tick_at 09:11:00
+  assert_eq '[[22,"2026-12-03T12:00:00Z","2026-12-03T12:10:00Z",600]]' "$(track_entries)" "a minimum over idle_seconds is held to it, never past the tick"
+  status_at 09:12:00
+  assert_in "$OUT" "min_seconds: limited to idle_seconds (600s)" "and status says so"
+  sync_config true
+}
+
+test_the_tick_log_is_private_bounded_and_names_a_failure_without_the_token() {
+  reset_sim
+  sync_config true
+  prompt_at 09:00:00
+  sim "__fail?code=500"
+  tick_at 09:00:30
+  assert_eq 1 "$RC" "the tick fails"
+  sim "__fail?code=off"
+  assert_in "$TICK_LOG" "request failed (Transient, server)" "the failure and its type"
+  assert_not_in "$TICK_LOG" "$TOKEN" "no token"
+  assert_eq "-rw-------" "$(ls -l "$TICK_LOG" | cut -c1-10)" "private"
+  head -c 70000 /dev/zero | tr '\0' 'x' >>"$TICK_LOG"
+  printf '\n' >>"$TICK_LOG"
+  tick_at 09:40:00   # after the cooldown: the 40-minute-old prompt is dropped, with a line
+  assert_in "$TICK_LOG" "too long ago" "a dropped start gives its reason"
+  [[ "$(wc -c <"$TICK_LOG" | tr -d ' ')" -lt 65536 ]] || fail "the log grew past its limit"
+  assert_eq "-rw-------" "$(ls -l "$TICK_LOG" | cut -c1-10)" "still private after the cut"
+}
+
 run_test() {
   CURRENT_TEST="$1"
   TEST_NUMBER=$((TEST_NUMBER + 1))
@@ -2997,6 +3128,10 @@ run_test "ticket 24 confirm asks for an id when two proposals wait and never ign
 run_test "ticket 24 track confirm asks block by block oldest first" test_ticket24_track_confirm_asks_block_by_block_oldest_first
 run_test "ticket 24 pause and switch carry a confirmed description" test_ticket24_pause_and_switch_carry_a_confirmed_description
 run_test "ticket 24 a stop whose answer was lost is settled by a read never by a second update" test_ticket24_a_stop_whose_answer_was_lost_is_settled_by_a_read_never_by_a_second_update
+run_test "a prompt with no timer opens one at its own instant and an agent signal never does" test_a_prompt_with_no_timer_opens_one_at_its_own_instant_and_an_agent_signal_never_does
+run_test "a prompt never opens over another timer, in observation or when switched off" test_a_prompt_never_opens_over_another_timer_in_observation_or_when_switched_off
+run_test "an idle stop never leaves an entry shorter than the minimum" test_an_idle_stop_never_leaves_an_entry_shorter_than_the_minimum
+run_test "the tick log is private, bounded and names a failure without the token" test_the_tick_log_is_private_bounded_and_names_a_failure_without_the_token
 run_test "no automatic PUT or DELETE anywhere in the suite" test_no_automatic_put_or_delete_in_the_whole_suite
 
 printf '1..%s\n' "$TEST_NUMBER"

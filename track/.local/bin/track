@@ -5,7 +5,8 @@ Standard library only. The private per-machine map lives in
 ~/.config/track/config.json (see docs/track.config.example.json); state in
 ~/.agents/state/track/state.json. Observation is the default: unless the map
 sets "writing": true, mutating commands print what they would send and do
-nothing. `track sync` publishes closed local intervals (see the sync section). The API token is read from the macOS Keychain inside this process
+nothing. `track sync` publishes closed local intervals (see the sync section). `track tick` (a LaunchAgent, every minute)
+opens a timer for a prompt in a mapped root, stops it when idle and logs each decision in tick.log (see the tick section). The API token is read from the macOS Keychain inside this process
 only and is never printed, exported, logged or stored.
 """
 import argparse
@@ -43,6 +44,8 @@ SIGNAL_KINDS = ("command", "prompt", "exit", "agent")
 WORK_KINDS = ("command", "prompt")  # the only signals that prove interactive work
 ACTIVE_KINDS = WORK_KINDS + ("agent",)  # what keeps a running timer alive: an agent at work counts, but opens no block
 IDLE_SECONDS = 600
+MIN_SECONDS = 900  # the least an idle-stopped timer lasts (map key min_seconds)
+TICK_LOG_MAX = 65536  # bytes of tick.log; past it the older half goes
 FOCUS_HOLD = ("paused", "breakDue", "overlayActive")
 MAX_CANDIDATES = 20
 GENERIC_SUBMISSION = "generic shell submission"
@@ -708,6 +711,12 @@ def idle_limit(cfg):
     return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else IDLE_SECONDS
 
 
+def min_secs(cfg):
+    """The least a timer of track's own lasts when it stops for inactivity. Never over the idle limit: the stop is
+    written idle_seconds after the last activity, so the padded end is always in the past and before any later block."""
+    return min(int(knob(cfg, "min_seconds", MIN_SECONDS, 0, 86400)), idle_limit(cfg))
+
+
 def foreground():
     """The selected terminal tab as {"status": ..., "tab": ...}: the one place that knows the platform.
 
@@ -1052,6 +1061,21 @@ def append_private(path, data):
         os.close(fd)
 
 
+def tick_log(text):
+    """One line per decision of the tick in tick.log: private, bounded, never raises. Only texts built here reach it:
+    no request body, no credential."""
+    with contextlib.suppress(OSError, ValueError, Fail):
+        path = os.path.join(state_dir(), "tick.log")
+        append_private(path, ("%s %s\n" % (now().astimezone().strftime("%Y-%m-%d %H:%M:%S%z"), clean(text)[:300])).encode())
+        if os.path.getsize(path) > TICK_LOG_MAX:
+            with open(path, "rb") as fh:
+                tail = fh.read()[-TICK_LOG_MAX // 2:]
+            fd, tmp = tempfile.mkstemp(dir=state_dir(), prefix=".ticklog-")  # mkstemp creates it 0600
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(tail[tail.find(b"\n") + 1:])
+            os.replace(tmp, path)
+
+
 def spool_signal(ev):
     append_private(os.path.join(state_dir(), "spool"), (json.dumps(ev, sort_keys=True) + "\n").encode())
 
@@ -1137,6 +1161,18 @@ def note_idle(cfg, state, ev):
         seen[str(pid)], changed = t, True
     if stop and stop["project_id"] == pid and t > stop["stop"] and "resume" not in stop:
         stop["resume"], changed = t, True
+    # A prompt with no timer of ours asks the tick for one, as an idle stop that already wants its restart: the tick's
+    # read, the manual block, the late drop and the lost-answer rules are the restart's own. Only a prompt asks (an
+    # agent working alone, or one still finishing after `track stop`, never opens a timer), and only one request waits.
+    # shortcut: a timer of ours ended in Toggl is still in cli_timer until the idle limit, so prompts ask for nothing
+    # until then; read the timer on a prompt if that gap shows up.
+    if ev["kind"] == "prompt" and writing(cfg) and cfg.get("auto_start") is not False and not mine and not state.get("pending"):
+        if manual_block(state):
+            if "prompt" not in state["external"]:  # told once by the tick
+                state["external"]["prompt"], changed = t, True
+        elif not stop or (stop.get("settled") and "resume" not in stop and stop["project_id"] != pid):
+            state["idle_stop"] = {"project_id": pid, "stop": t, "settled": True, "resume": t, "auto": True}
+            changed = True
     return changed
 
 
@@ -2107,6 +2143,8 @@ def cmd_status(cfg, args):
     print_activity(cfg, state)
     print_sync(cfg, state)
     print_tick(cfg, state)
+    if knob(cfg, "min_seconds", MIN_SECONDS, 0, 86400) > idle_limit(cfg):
+        print("min_seconds: limited to idle_seconds (%ds)" % idle_limit(cfg))
     print_pending(cfg, state)
     if state.get("manual_pause"):
         try:
@@ -2273,8 +2311,9 @@ def cmd_switch(cfg, args):
 # The LaunchAgent's minute. Idle means no activity in the project root of the timer track started for idle_seconds
 # (default 600). The stop is written with the last activity as its end, through the entry's own update; the record in
 # state["idle_stop"] goes to disk before it, so a lost answer is settled by one read and never answered by a second stop.
-# Only that record lets a later activity in the same project start a new timer: a stop, pause, switch or start by the
-# person removes it. Nothing here touches a timer track did not start, and everything is local until there is work.
+# That record lets a later activity in the same project start a new timer: a stop, pause, switch or start by the
+# person removes it. A prompt with no timer of ours writes the same record on its own (note_idle), so the next prompt
+# after any of those opens a timer again; the end is never under min_seconds after the start. Decisions go to tick.log. Nothing here touches a timer track did not start, and everything is local until there is work.
 
 def idle_over(cfg, state, t):
     """True when the owned timer has been idle for the limit; also when nothing local says since when (a read follows)."""
@@ -2287,7 +2326,9 @@ def stop_idle(cfg, prov, state, cur):
     """Ends the owned timer `cur` at its last activity, never before its start nor after now. The update carries every
     field the entry has now, so nothing is lost if the provider treats it as a replacement."""
     seen = (state.get("last_active") or {}).get(str(cur["project_id"]))
-    end = min(max([parse_time(cur["start"])] + ([at(seen)] if seen else [])), now())
+    start = parse_time(cur["start"])
+    last = max([start] + ([at(seen)] if seen else []))
+    end = min(max(last, start + timedelta(seconds=min_secs(cfg))), now())
     block = find_block(state, cur["id"])
     text = block["text"] if block and block.get("confirmed") else None  # the person's confirmed description rides the stop
     body = entry_body(cur, start=cur["start"], stop=utc(end), duration=int((end - parse_time(cur["start"])).total_seconds()))
@@ -2296,6 +2337,8 @@ def stop_idle(cfg, prov, state, cur):
     block = end_own(state, cur, body)
     block["sent"] = block.get("sent") or text is not None
     state["idle_stop"] = {"id": cur["id"], "project_id": cur["project_id"], "stop": utc(end)}
+    if end > last:
+        state["idle_stop"]["padded"] = True
     if state["cli_timer"].get("resume"):  # activity that ended a long silence: the restart's start
         state["idle_stop"]["resume"] = state["cli_timer"]["resume"]
     save_state(state)  # before the update: after a lost answer the next tick finds it
@@ -2316,12 +2359,16 @@ def settle_stop(cfg, state):
     state.pop("cli_timer", None)
     state["idle_stop"]["settled"] = True
     save_state(state)
-    notify("track: timer stopped for inactivity; it ends at %s, the last activity (%s)"
-           % (local_time(cfg, state["idle_stop"]["stop"]), label(cfg, state["idle_stop"]["project_id"])))
+    text = "timer stopped for inactivity; it ends at %s, the %s (%s)" % (
+        local_time(cfg, state["idle_stop"]["stop"]), "minimum length" if state["idle_stop"].get("padded") else "last activity",
+        label(cfg, state["idle_stop"]["project_id"]))
+    tick_log(text)
+    notify("track: " + text)
 
 
 def restart_idle(cfg, prov, state, cur):
     stop = state["idle_stop"]
+    what = "start" if stop.get("auto") else "restart"
     entry = next((e for e in cfg["projects"] if e.get("project_id") == stop["project_id"]), None)
     if cur and owned(state, cur):  # an earlier restart whose answer was lost: it landed
         lost = find_block(state, stop.get("id"))
@@ -2331,6 +2378,7 @@ def restart_idle(cfg, prov, state, cur):
         save_state(state)
     elif cur or entry is None:  # someone else's timer owns the time now, or the project left the map
         state.pop("idle_stop")
+        tick_log("%s dropped: %s" % (what, "another timer is running" if cur else "the project left the map"))
         if cur and foreign_timer(state, cur):
             block_manual(state, foreign_why(cfg, cur))
         save_state(state)
@@ -2338,8 +2386,10 @@ def restart_idle(cfg, prov, state, cur):
     elif (now() - at(stop["resume"])).total_seconds() > idle_limit(cfg):  # a quota wait or a failure made it late
         state.pop("idle_stop")
         save_state(state)
-        notify("track: the automatic restart for the activity at %s was not done (too long ago); use track start"
-               % local_time(cfg, stop["resume"]))
+        text = "the automatic %s for the activity at %s was not done (too long ago); use track start" % (
+            what, local_time(cfg, stop["resume"]))
+        tick_log(text)
+        notify("track: " + text)
         return
     else:
         try:
@@ -2351,11 +2401,15 @@ def restart_idle(cfg, prov, state, cur):
                 state.pop("pending", None)
                 state.pop("idle_stop", None)
                 save_state(state)
+                tick_log("%s dropped: the provider refused it" % what)
             elif "pending" not in state and not isinstance(err, (Transient, Quota, Rejected, Keychain)):
                 state.pop("idle_stop", None)
                 save_state(state)
+                tick_log("%s dropped: it cannot be done (see the failure below)" % what)
             raise
-    notify("track: timer restarted at %s for the activity in %s" % (local_time(cfg, stop["resume"]), label(cfg, stop["project_id"])))
+    text = "timer %sed at %s for the activity in %s" % (what, local_time(cfg, stop["resume"]), label(cfg, stop["project_id"]))
+    tick_log(text)
+    notify("track: " + text)
 
 
 def cmd_tick(cfg, args):
@@ -2370,6 +2424,13 @@ def cmd_tick(cfg, args):
         save_state(state)
     blocked = manual_block(state)  # the time is the person's: nothing restarts later, but our own idle timer still stops
     if blocked:
+        ext = state["external"]
+        if ext.get("prompt") and not ext.get("told"):  # a prompt that opened nothing: said once per block
+            ext["told"] = True
+            text = "the prompt at %s opened no timer: %s; run track resume" % (local_time(cfg, ext["prompt"]), ext.get("reason"))
+            tick_log(text)
+            notify("track: " + text)
+            save_state(state)
         if state.pop("idle_stop", None) is not None:
             save_state(state)
         stop = {}
@@ -2384,6 +2445,8 @@ def cmd_tick(cfg, args):
     if not writing(cfg):  # preview only: no read, no request
         if idle:
             seen = (state.get("last_active") or {}).get(str(mine["project_id"])) or mine.get("start")
+            if seen and mine.get("start"):
+                seen = utc(min(max(at(seen), at(mine["start"]) + timedelta(seconds=min_secs(cfg))), now()))
             print("observation: the timer would stop at %s, its last activity" % (local_time(cfg, seen) if seen else "?"))
             if state.get("idle_preview") != {"stop": seen}:
                 state["idle_preview"] = {"stop": seen}
@@ -2409,6 +2472,7 @@ def cmd_tick(cfg, args):
     if cur and foreign_timer(state, cur):  # a timer track did not start: never stopped, never restarted
         block_manual(state, foreign_why(cfg, cur))
         save_state(state)
+        tick_log("%s and track did not start it: nothing touched, nothing starts until track resume" % foreign_why(cfg, cur))
         return None
     running = bool(cur) and owned(state, cur)
     if unsettled and running:  # the update did not land: forget it and judge again
@@ -2417,6 +2481,7 @@ def cmd_tick(cfg, args):
             unend(lost)
         state.pop("idle_stop")
         save_state(state)
+        tick_log("the idle stop did not land; the timer still runs and is judged again")
     elif unsettled:  # the entry is not running: was it our update or the person's?
         try:
             row = prov.call("GET", "/me/time_entries/%s" % stop["id"])
@@ -2432,9 +2497,11 @@ def cmd_tick(cfg, args):
             state.pop("idle_stop")
             state.pop("cli_timer", None)
             save_state(state)
+            tick_log("the timer was ended or changed outside track before the idle stop; nothing restarts")
     if state.get("cli_timer") and not running:  # ended elsewhere: the person's own stop never restarts
         state.pop("cli_timer")
         save_state(state)
+        tick_log("the timer was ended outside track; forgotten")
     elif state.get("cli_timer"):
         state["cli_timer"].setdefault("start", cur["start"])
         if idle_over(cfg, state, now()):
@@ -2445,6 +2512,7 @@ def cmd_tick(cfg, args):
         if had_pending and not read:  # the start may have landed and been stopped by the person: never start again
             state.pop("idle_stop")
             save_state(state)
+            tick_log("start dropped: an earlier start may have landed and been stopped by the person")
         else:
             restart_idle(cfg, prov, state, cur)
     if not blocked:
@@ -2480,6 +2548,8 @@ def run_tick(cfg, args):
         return 0  # the next minute tries again
     except Fail as caught:
         err = caught
+        kind = getattr(err, "cause", None) or getattr(err, "code", None)
+        tick_log("request failed (%s%s): %s" % (type(err).__name__, ", %s" % kind if kind else "", err))
     note_tick(str(err) if err else None, keep=bool(held))
     if err is not None:
         if isinstance(err, (Transient, Refused)):
