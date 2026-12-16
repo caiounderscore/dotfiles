@@ -49,13 +49,17 @@ part while its inputs remain unchanged. Do not count an unavailable specialist a
 
 ### Simplification
 
-- Review only the delivery's contribution. Exclude generated volume from savings. Start with what can disappear,
-  then search outside the diff for equivalent code, platform guarantees, standard library and installed dependencies.
-  Cite the actual symbol and callers. Apply the `codebase-design` deletion test. If complexity merely spreads to
+- Limit cuts to the delivery. First look for whole responsibilities that can disappear. Trace production callers,
+  indirect consumers and contracts. Apply the `codebase-design` deletion test. If complexity merely spreads to
   callers, keep the abstraction. Avoid merging distinct policies behind flags.
-- Look for obsolete capabilities, duplicate rules, unnecessary state and repeated work. Include tests, comments
-  and efficiency only for concrete gains. Preserve behavioral coverage. Consider a small local duplication when
-  sharing would increase coupling.
+- Search for structural duplication even when names or formatting differ. Compare control flow, queries, schemas,
+  manifests and test setup. Look beyond the diff for equivalent code, then check platform guarantees, the standard
+  library and installed dependencies. Cite symbols and callers. Keep local duplication when sharing adds coupling.
+- Check unnecessary state and repeated work. Preserve behavioral coverage. Include tests, comments and efficiency
+  only for concrete gains. Quantify runtime savings in their own units, such as queries per batch.
+- Estimate net handwritten lines saved per suggestion (removed minus added, including helpers and caller changes).
+  Show the basis, use a range if needed, split out tests and explain any unknowns. Count a canonical source once
+  and exclude generated files and mirrors. Distinguish estimates from measured diffs.
 - For each candidate show location, evidence, smallest change, reuse, maintenance gain, risk and an equivalence
   check. Compare outputs, errors, ordering, side effects and operational guarantees, including isolation, retries
   and observability. Run focused comparisons when feasible without competing for fixtures or services.
@@ -70,8 +74,16 @@ The coordinator writes one local Markdown report in Portuguese. For my delivery 
 `~/.agents/state/dev-flow/<project>/` outside the repositories. Use a unique round filename and return its path.
 With a no-write request, keep the review entirely in chat, including the handoff, and skip checks that write.
 
-- Lead with the verdict when applicable, exact scope, source revisions, coverage and gaps. Keep Spec, Standards
-  and Simplification visible. Deduplicate by cause after review, retaining cross-references and distinct evidence.
+- Before reporting, on resume and at handoff, compare scope, base, HEAD and spec with the pinned inputs. Preserve
+  the original assessment. Revalidate affected findings and acceptance criteria. Identify the revisions checked
+  and keep different scopes separate. A commit alone cannot close a finding.
+- Lead both the report and the chat response with the same short summary of the analyses performed, scope and gaps.
+  For correctness, give the verdict, acceptance criteria totals by status and open findings by severity. If inputs
+  changed, separate the original counts from the latest verified status. Identify closed, residual, reclassified
+  and unverified findings by ID. Flag incomplete counts and missing evidence explicitly.
+  For simplification, name the best opportunities and subtotal only non-overlapping net estimates, noting omissions.
+- Record exact source revisions. Keep the applicable Spec, Standards and Simplification sections visible.
+  Deduplicate by cause after review, retaining cross-references and distinct evidence.
   Use one `C01`, `C02` sequence across all correctness findings, including Standards and specialists, and a separate
   `S01`, `S02` sequence for optional simplifications. Keep IDs on retry and honor existing IDs in older reports.
 - After independent analysis, reconcile earlier reports supplied or available in the same project's review folder
@@ -79,12 +91,9 @@ With a no-write request, keep the review entirely in chat, including the handoff
   blocker cite current evidence for keeping, reclassifying or closing it, or mark it unverified. Silence is not
   evidence of a fix. Summarize new findings and omitted or reclassified blockers in the handoff.
 - Include severity or priority, `file:line`, evidence, consequence, concrete recommendation and tests. Separate
-  rejected cuts and open decisions. In chat, name the highest-value simplifications alongside the verdict when
-  available. For peer review include paste-ready Bitbucket comments in a colleague's tone.
+  rejected cuts and open decisions. For peer review include paste-ready Bitbucket comments in a colleague's tone.
   Stop there. For my delivery give a short Claude Code prompt with the actual report path and my selected IDs or
   batch when known. A report alone does not authorize changes.
-- On resume or handoff, compare the recorded scope, base, HEAD and spec with current inputs. Preserve stale
-  evidence as history. Revalidate affected findings before relying on them. Never silently combine different scopes.
 
 ## Apply and verify my selection
 
@@ -100,5 +109,5 @@ With a no-write request, keep the review entirely in chat, including the handoff
    Repeat the full review on material changes to scope, base or contract, or on request. Carry forward unresolved
    blockers and coverage gaps. The merge decision stays with me.
 5. At delivery extend `Flow metrics` with unique simplifications absent from the other reviews, confirmed, applied
-   and rejected counts, rejection reasons and maintenance gains. Count each cause once. Include net handwritten
-   lines only when measurable, excluding generated copies.
+   and rejected counts, rejection reasons and maintenance gains. Count each cause once. Report measured net
+   handwritten lines saved by applied changes separately from estimates when available.

@@ -62,8 +62,8 @@ mean execution, all tickets resolved mean review, an open PR means delivery, and
   `security_lens`, and `reliability_lens` agents on the draft and grill me only on their open questions.
 - After I approve the tickets, move planning drafts outside `.scratch/` (plans, spec drafts, ticket drafts) into
   `.scratch/<feature>/drafts/`, so the spec and tickets are the only planning files left in the workspace.
-- Give each ticket a `Persona:` line with exactly one value: `backend-go`, `platform-engineer`, `devops`, or
-  `implementer`. A ticket that needs two personas is two tickets.
+- Give each ticket a `Persona:` line with exactly one value: `backend-go`, `platform-engineer`, `devops`,
+  `security-engineer`, `data-engineer`, `bi-engineer`, or `implementer`. A ticket that needs two personas is two tickets.
 - Mark a ticket `Risk: high`, followed by a one-line reason, only when its own change moves money or changes
   concurrency, data migrations, or auth; otherwise write `Risk: normal`. Documentation-only tickets are never high.
 - Plan at `xhigh` effort; use `ultra` only to fan out parallel research.
@@ -83,7 +83,7 @@ mean execution, all tickets resolved mean review, an open PR means delivery, and
 |---|---|---|
 | Orchestrator: frontier, merges, decisions | main session | Opus |
 | Exploration notes for the tickets | `Explore` | its default |
-| One ticket, by its `Persona:` line | `backend-go`, `platform-engineer`, `devops`, or `implementer` | Sonnet |
+| One ticket, by its `Persona:` line | `backend-go`, `platform-engineer`, `devops`, `security-engineer`, `data-engineer`, `bi-engineer`, or `implementer` | Sonnet |
 | Merger into the integration branch | `implementer` | Sonnet |
 | Spec and Standards axes of `/code-review` | `validator`, one per axis | Sonnet |
 | Quality axis, the `/ponytail-review` checklist | `validator` | Sonnet |
@@ -91,6 +91,7 @@ mean execution, all tickets resolved mean review, an open PR means delivery, and
 | Fix lean and smell findings | `simplifier` | Sonnet |
 | Fix bug findings | the ticket's persona | Sonnet |
 | Extra review on `Risk: high` | `security-reviewer` and `reliability-reviewer` | Opus and Sonnet |
+| Extra review when the diff touches SQL, SQLX, migrations, or embedded queries | `sql-reviewer` | Sonnet |
 | Escalation | the same agent with `model: fable` | Fable |
 
 - Escalate to Fable only for a ticket whose implementer failed twice, or for the security review of a `Risk: high`
