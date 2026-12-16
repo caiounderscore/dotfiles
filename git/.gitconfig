@@ -23,12 +23,22 @@
 [color]
 	ui = auto
 
-# Use SSH for Bitbucket even when a remote is configured with an https URL.
-[url "git@bitbucket.org:"]
+# Use the Bitbucket SSH host for HTTPS, scp-style and SSH remotes.
+[url "git@ssh.bitbucket.org:"]
 	insteadOf = https://bitbucket.org/
+	insteadOf = git@bitbucket.org:
+[url "ssh://git@ssh.bitbucket.org/"]
+	insteadOf = ssh://git@bitbucket.org/
 
 [alias]
 	st = status
 	co = checkout
 	br = branch
 	lg = log --oneline --graph --decorate --all
+
+[credential "https://github.com"]
+	helper =
+	helper = !gh auth git-credential
+[credential "https://gist.github.com"]
+	helper =
+	helper = !gh auth git-credential
