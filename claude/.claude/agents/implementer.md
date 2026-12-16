@@ -1,6 +1,6 @@
 ---
 name: implementer
-description: Sonnet implementer for one scoped, already-planned change. Use for every implementation step the Opus orchestrator delegates, including Workflow agent() calls with agentType 'implementer'. Give it the objective, files, constraints, and acceptance checks.
+description: "Sonnet implementer for integration merges and scoped work without a matching specialist. Use for tickets marked `Persona: implementer` and Workflow agent() calls with agentType 'implementer'. Give it the objective, files, constraints and acceptance checks."
 model: sonnet
 skills:
   - tdd

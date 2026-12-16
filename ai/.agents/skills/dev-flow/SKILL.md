@@ -62,8 +62,15 @@ mean execution, all tickets resolved mean review, an open PR means delivery, and
   `security_lens`, and `reliability_lens` agents on the draft and grill me only on their open questions.
 - After I approve the tickets, move planning drafts outside `.scratch/` (plans, spec drafts, ticket drafts) into
   `.scratch/<feature>/drafts/`, so the spec and tickets are the only planning files left in the workspace.
-- Give each ticket a `Persona:` line with exactly one value: `backend-go`, `platform-engineer`, `devops`,
-  `security-engineer`, `data-engineer`, `bi-engineer`, or `implementer`. A ticket that needs two personas is two tickets.
+- Assign one persona per ticket using the `Persona:` line. Choose from `backend-go`, `fullstack-typescript`,
+  `platform-engineer`, `devops`, `security-engineer`, `data-engineer`, `bi-engineer` and `implementer`.
+  A ticket that needs two personas is two tickets.
+- Choose `fullstack-typescript` for TypeScript application logic on Cloudflare Workers, React frontends,
+  or one feature spanning both. This covers the Backoffice API, Panel, Warp and Hub when applicable.
+  Route Go services to `backend-go`, deployments, DNS and CI to `devops`, and Terraform or Kubernetes
+  configuration to `platform-engineer`.
+  Apply this rule to new tickets, missing personas and direct delegation. Preserve explicit assignments.
+  Use `implementer` for general work without a matching specialist and for integration merges.
 - Mark a ticket `Risk: high`, followed by a one-line reason, only when its own change moves money or changes
   concurrency, data migrations, or auth; otherwise write `Risk: normal`. Documentation-only tickets are never high.
 - Plan at `xhigh` effort; use `ultra` only to fan out parallel research.
@@ -83,7 +90,7 @@ mean execution, all tickets resolved mean review, an open PR means delivery, and
 |---|---|---|
 | Orchestrator: frontier, merges, decisions | main session | Opus |
 | Exploration notes for the tickets | `Explore` | its default |
-| One ticket, by its `Persona:` line | `backend-go`, `platform-engineer`, `devops`, `security-engineer`, `data-engineer`, `bi-engineer`, or `implementer` | Sonnet |
+| One ticket, by its `Persona:` line | `backend-go`, `fullstack-typescript`, `platform-engineer`, `devops`, `security-engineer`, `data-engineer`, `bi-engineer`, or `implementer` | Sonnet |
 | Merger into the integration branch | `implementer` | Sonnet |
 | Spec and Standards axes of `/code-review` | `validator`, one per axis | Sonnet |
 | Quality axis, the `/ponytail-review` checklist | `validator` | Sonnet |
