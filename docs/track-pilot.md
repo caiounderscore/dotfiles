@@ -148,8 +148,9 @@ root, and restarts on the next activity there. Rules, all local until there is s
   so nothing opens over a timer track did not start, an on-site visit or a manual block (the ignored prompt is told
   once), and a prompt in another root never switches the running timer. `"auto_start": false` in the map turns it off;
   observation mode asks for nothing. A start more than `idle_seconds` late is dropped with a notice.
-  Known limit: a timer of track's own that was ended in Toggl is only noticed at the idle limit, so prompts open nothing
-  until then.
+  A timer of track's own that was ended in Toggl is noticed while work goes on: the tick reads the running timer once
+  per `verify_seconds` (default 600) of activity, forgets a timer that is gone (one line in the log) and the next
+  prompt opens a new one. Idle minutes cost no read and the idle stop is unchanged.
 - Minimum length: an idle stop ends the entry at the last activity, but never under `min_seconds` (default 900) after
   its start. The value is held to `idle_seconds` (`track status` says so), which keeps the padded end before the tick
   that writes it and before any later block. `track stop`, `pause` and `switch` end at their own instant, unpadded, and

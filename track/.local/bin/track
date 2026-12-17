@@ -45,6 +45,7 @@ WORK_KINDS = ("command", "prompt")  # the only signals that prove interactive wo
 ACTIVE_KINDS = WORK_KINDS + ("agent",)  # what keeps a running timer alive: an agent at work counts, but opens no block
 IDLE_SECONDS = 600
 MIN_SECONDS = 900  # the least an idle-stopped timer lasts (map key min_seconds)
+VERIFY_SECONDS = 600  # while there is activity, how often the tick checks that its timer still runs (map key verify_seconds)
 TICK_LOG_MAX = 65536  # bytes of tick.log; past it the older half goes
 FOCUS_HOLD = ("paused", "breakDue", "overlayActive")
 MAX_CANDIDATES = 20
@@ -1164,8 +1165,8 @@ def note_idle(cfg, state, ev):
     # A prompt with no timer of ours asks the tick for one, as an idle stop that already wants its restart: the tick's
     # read, the manual block, the late drop and the lost-answer rules are the restart's own. Only a prompt asks (an
     # agent working alone, or one still finishing after `track stop`, never opens a timer), and only one request waits.
-    # shortcut: a timer of ours ended in Toggl is still in cli_timer until the idle limit, so prompts ask for nothing
-    # until then; read the timer on a prompt if that gap shows up.
+    # A timer of ours ended in Toggl stays in cli_timer until the tick's next check (verify_seconds); prompts ask for
+    # nothing until then.
     if ev["kind"] == "prompt" and writing(cfg) and cfg.get("auto_start") is not False and not mine and not state.get("pending"):
         if manual_block(state):
             if "prompt" not in state["external"]:  # told once by the tick
@@ -2438,7 +2439,12 @@ def cmd_tick(cfg, args):
     idle = bool(mine) and not unsettled and idle_over(cfg, state, now())
     restart = not blocked and bool(stop.get("settled") and stop.get("resume"))
     sending = writing(cfg) and not blocked and bool(owed(state))  # a description the person confirmed while nothing could be sent
-    if not (unsettled or idle or restart or sending):
+    # While there is activity nothing above ever reads the provider, so a timer ended in Toggl would stay "ours" for the
+    # whole session: one read per verify_seconds of work finds it. Idle time costs none, and the idle stop is unchanged.
+    ref, seen = (mine or {}).get("checked") or (mine or {}).get("start"), (state.get("last_active") or {}).get(key)
+    verify = (writing(cfg) and not idle and bool(ref and seen) and at(seen) > at(ref)
+              and (now() - at(ref)).total_seconds() >= knob(cfg, "verify_seconds", VERIFY_SECONDS, 60, 86400))
+    if not (unsettled or idle or restart or sending or verify):
         if [state.pop(k, None) for k in ("idle_preview", "tick_wait")] != [None, None]:
             save_state(state)
         return None
@@ -2461,7 +2467,7 @@ def cmd_tick(cfg, args):
         print("tick: waiting after a failure until %s" % local_time(cfg, wait["until"]))
         return "waiting"
     prov = Provider(cfg)
-    if not (unsettled or idle or restart):  # only a confirmed description is owed: no timer to read
+    if not (unsettled or idle or restart or verify):  # only a confirmed description is owed: no timer to read
         send_owed(cfg, prov, state)
         if state.pop("tick_wait", None) is not None:
             save_state(state)
@@ -2501,9 +2507,12 @@ def cmd_tick(cfg, args):
     if state.get("cli_timer") and not running:  # ended elsewhere: the person's own stop never restarts
         state.pop("cli_timer")
         save_state(state)
-        tick_log("the timer was ended outside track; forgotten")
+        tick_log("the timer was ended outside track; forgotten (the next prompt opens a new one)")
     elif state.get("cli_timer"):
         state["cli_timer"].setdefault("start", cur["start"])
+        if verify:
+            state["cli_timer"]["checked"] = utc(now())
+            save_state(state)
         if idle_over(cfg, state, now()):
             stop_idle(cfg, prov, state, cur)
             cur = None

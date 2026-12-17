@@ -780,7 +780,7 @@ PY
 # sync_config WRITING: the map, with the retry limit fixed at three attempts spaced 0.4 s apart.
 sync_config() {
   write_config "$1"
-  jq '.sync_attempts = 3 | .sync_spacing_seconds = 0.4 | .sync_cooldown_seconds = 300 | .min_seconds = 0' "$CONFIG_FILE" >"$CONFIG_FILE.new" \
+  jq '.sync_attempts = 3 | .sync_spacing_seconds = 0.4 | .sync_cooldown_seconds = 300 | .min_seconds = 0 | .verify_seconds = 86400' "$CONFIG_FILE" >"$CONFIG_FILE.new" \
     && mv "$CONFIG_FILE.new" "$CONFIG_FILE"
 }
 # closed_state PID START END...: a state whose local activity holds closed intervals (UTC), as signals would leave it.
@@ -2983,6 +2983,47 @@ test_an_idle_stop_never_leaves_an_entry_shorter_than_the_minimum() {
   sync_config true
 }
 
+test_a_timer_ended_in_the_provider_is_noticed_while_work_goes_on_and_the_next_prompt_opens_another() {
+  reset_sim
+  sync_config true
+  jq 'del(.verify_seconds)' "$CONFIG_FILE" >"$CONFIG_FILE.new" && mv "$CONFIG_FILE.new" "$CONFIG_FILE"
+  start_at 09:00:00
+  agent_at 09:05:00
+  quiet
+  tick_at 09:05:30
+  assert_eq 0 "$(request_count)" "under ten minutes: no read"
+  agent_at 09:10:10
+  tick_at 09:10:30
+  assert_eq 1 "$(request_count)" "ten minutes of work: one read of the timer"
+  assert_eq 0 "$(mutations)" "a running timer is left as it is"
+  tick_at 09:11:30
+  assert_eq 1 "$(request_count)" "and the next minute costs nothing"
+  sim __edit '{"id":1,"stop":"2026-12-03T12:12:00Z","duration":720}'  # the person ends it in Toggl
+  agent_at 09:15:00
+  agent_at 09:20:40
+  quiet
+  tick_at 09:21:00
+  assert_eq 1 "$(request_count)" "the next check reads it"
+  assert_eq 0 "$(mutations)" "and touches nothing"
+  assert_eq null "$(state_q '.cli_timer // null')" "the ended timer is no longer ours, long before the idle limit"
+  assert_in "$TICK_LOG" "ended outside track" "and the log says so"
+  prompt_at 09:22:00
+  tick_at 09:22:30
+  assert_eq '["2026-12-03T12:00:00Z","2026-12-03T12:22:00Z"]' "$(starts)" "the next prompt opens a new timer"
+  reset_sim
+  sync_config true
+  jq 'del(.verify_seconds)' "$CONFIG_FILE" >"$CONFIG_FILE.new" && mv "$CONFIG_FILE.new" "$CONFIG_FILE"
+  start_at 09:00:00
+  agent_at 09:05:00
+  tick_at 09:14:00
+  quiet
+  tick_at 09:15:00
+  assert_eq 0 "$(request_count)" "no activity since the check: an idle minute costs no read"
+  tick_at 09:16:00
+  assert_eq '[[22,"2026-12-03T12:00:00Z","2026-12-03T12:05:00Z",300]]' "$(track_entries)" "and the idle stop is what it was: idle_seconds after the last activity, ending at it"
+  sync_config true
+}
+
 test_the_tick_log_is_private_bounded_and_names_a_failure_without_the_token() {
   reset_sim
   sync_config true
@@ -3131,6 +3172,7 @@ run_test "ticket 24 a stop whose answer was lost is settled by a read never by a
 run_test "a prompt with no timer opens one at its own instant and an agent signal never does" test_a_prompt_with_no_timer_opens_one_at_its_own_instant_and_an_agent_signal_never_does
 run_test "a prompt never opens over another timer, in observation or when switched off" test_a_prompt_never_opens_over_another_timer_in_observation_or_when_switched_off
 run_test "an idle stop never leaves an entry shorter than the minimum" test_an_idle_stop_never_leaves_an_entry_shorter_than_the_minimum
+run_test "a timer ended in the provider is noticed while work goes on and the next prompt opens another" test_a_timer_ended_in_the_provider_is_noticed_while_work_goes_on_and_the_next_prompt_opens_another
 run_test "the tick log is private, bounded and names a failure without the token" test_the_tick_log_is_private_bounded_and_names_a_failure_without_the_token
 run_test "no automatic PUT or DELETE anywhere in the suite" test_no_automatic_put_or_delete_in_the_whole_suite
 
